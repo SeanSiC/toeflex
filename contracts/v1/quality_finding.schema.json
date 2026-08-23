@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://toeflex.dev/contracts/v1/quality_finding.schema.json",
+  "title": "TOEFLex Quality Finding",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "contract_type": { "const": "quality_finding" },
+    "schema_version": { "const": "1.0.0" },
+    "finding_id": { "$ref": "#/$defs/identifier" },
+    "trace": { "$ref": "#/$defs/trace" },
+    "category": { "enum": ["missing", "ambiguous", "conflicting", "duplicate", "degraded", "unsupported", "other"] },
+    "severity": { "enum": ["info", "warning", "blocking"] },
+    "state": { "enum": ["open", "resolved", "accepted"] },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "evidence_ids": { "type": "array", "items": { "$ref": "#/$defs/identifier" } },
+    "asset_ids": { "type": "array", "items": { "$ref": "#/$defs/identifier" } },
+    "details": { "$ref": "#/$defs/diagnostic_object" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "resolved_at": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] },
+    "resolution_note": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 512 }, { "type": "null" }] }
+  },
+  "required": [
+    "contract_type",
+    "schema_version",
+    "finding_id",
+    "trace",
+    "category",
+    "severity",
+    "state",
+    "summary",
+    "created_at"
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "state": { "enum": ["resolved", "accepted"] } }, "required": ["state"] },
+      "then": { "required": ["resolved_at", "resolution_note"] }
+    },
+    {
+      "if": { "properties": { "state": { "const": "open" } }, "required": ["state"] },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": ["resolved_at"],
+              "properties": { "resolved_at": { "not": { "type": "null" } } }
+            },
+            {
+              "required": ["resolution_note"],
+              "properties": { "resolution_note": { "not": { "type": "null" } } }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    },
+    "trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trace_id": { "$ref": "#/$defs/identifier" },
+        "span_id": { "$ref": "#/$defs/identifier" },
+        "parent_span_id": { "$ref": "#/$defs/identifier" }
+      },
+      "required": ["trace_id", "span_id"]
+    },
+    "diagnostic_value": {
+      "anyOf": [
+        { "type": "string", "maxLength": 512 },
+        { "type": "integer" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "$ref": "#/$defs/diagnostic_object" },
+        { "type": "array", "items": { "$ref": "#/$defs/diagnostic_value" } },
+        { "type": "null" }
+      ]
+    },
+    "diagnostic_object": {
+      "type": "object",
+      "propertyNames": { "pattern": "^(?!(?:.*_)?(?:raw|private|content|text|transcript|response|answer|prompt|payload|body|media|source)(?:_.*)?$).+$" },
+      "additionalProperties": { "$ref": "#/$defs/diagnostic_value" }
+    }
+  }
+}

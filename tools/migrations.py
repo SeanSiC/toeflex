@@ -1,0 +1,70 @@
+"""Cross-platform migration checks and local migration commands."""
+
+import argparse
+import sqlite3
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+ALEMBIC_INI = REPOSITORY_ROOT / "apps" / "cloud_control_plane" / "alembic.ini"
+EXPECTED_TABLES = {"alembic_version", "projection_outbox", "schema_metadata"}
+
+
+def _config(database_url: str) -> Config:
+    config = Config(str(ALEMBIC_INI))
+    config.set_main_option("sqlalchemy.url", database_url)
+    return config
+
+
+def apply(database_url: str) -> None:
+    command.upgrade(_config(database_url), "head")
+
+
+def rollback(database_url: str) -> None:
+    command.downgrade(_config(database_url), "base")
+
+
+def _sqlite_tables(path: Path) -> set[str]:
+    with sqlite3.connect(path) as connection:
+        rows = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        return {str(row[0]) for row in rows}
+
+
+def check() -> None:
+    with tempfile.TemporaryDirectory(prefix="toeflex-migrations-") as directory:
+        working = Path(directory)
+        cycle_path = working / "cycle.sqlite3"
+        cycle_url = f"sqlite:///{cycle_path.as_posix()}"
+        apply(cycle_url)
+        if _sqlite_tables(cycle_path) != EXPECTED_TABLES:
+            raise RuntimeError("migration apply did not create the expected schema")
+        rollback(cycle_url)
+        if _sqlite_tables(cycle_path) != {"alembic_version"}:
+            raise RuntimeError("migration rollback left application tables behind")
+
+        rebuild_path = working / "clean-rebuild.sqlite3"
+        apply(f"sqlite:///{rebuild_path.as_posix()}")
+        if _sqlite_tables(rebuild_path) != EXPECTED_TABLES:
+            raise RuntimeError("clean migration rebuild did not create the expected schema")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("apply", "rollback", "check"))
+    parser.add_argument("--database-url", default="sqlite:///.local/toeflex.db")
+    args = parser.parse_args(argv)
+    if args.action == "apply":
+        apply(args.database_url)
+    elif args.action == "rollback":
+        rollback(args.database_url)
+    else:
+        check()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

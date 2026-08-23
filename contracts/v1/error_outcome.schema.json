@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://toeflex.dev/contracts/v1/error_outcome.schema.json",
+  "title": "TOEFLex Error Outcome",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "contract_type": { "const": "error_outcome" },
+    "schema_version": { "const": "1.0.0" },
+    "error_id": { "$ref": "#/$defs/identifier" },
+    "trace": { "$ref": "#/$defs/trace" },
+    "classification": { "enum": ["validation", "version_mismatch", "authorization", "not_found", "conflict", "review_required", "unsupported", "resource_exhaustion", "timeout", "dependency", "internal"] },
+    "code": { "$ref": "#/$defs/identifier" },
+    "message": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "retryable": { "type": "boolean" },
+    "details": { "$ref": "#/$defs/diagnostic_object" },
+    "occurred_at": { "type": "string", "format": "date-time" }
+  },
+  "required": [
+    "contract_type",
+    "schema_version",
+    "error_id",
+    "trace",
+    "classification",
+    "code",
+    "message",
+    "retryable",
+    "occurred_at"
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    },
+    "trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trace_id": { "$ref": "#/$defs/identifier" },
+        "span_id": { "$ref": "#/$defs/identifier" },
+        "parent_span_id": { "$ref": "#/$defs/identifier" }
+      },
+      "required": ["trace_id", "span_id"]
+    },
+    "diagnostic_value": {
+      "anyOf": [
+        { "type": "string", "maxLength": 512 },
+        { "type": "integer" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "$ref": "#/$defs/diagnostic_object" },
+        { "type": "array", "items": { "$ref": "#/$defs/diagnostic_value" } },
+        { "type": "null" }
+      ]
+    },
+    "diagnostic_object": {
+      "type": "object",
+      "propertyNames": { "pattern": "^(?!(?:.*_)?(?:raw|private|content|text|transcript|response|answer|prompt|payload|body|media|source)(?:_.*)?$).+$" },
+      "additionalProperties": { "$ref": "#/$defs/diagnostic_value" }
+    }
+  }
+}

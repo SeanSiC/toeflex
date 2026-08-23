@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "toeflex-processing-node"
+version = "0.1.0"
+description = "TOEFLex outbound-only Processing Node coordinator"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "toeflex-contracts",
+    "toeflex-foundation",
+]
+
+[project.scripts]
+toeflex-processing-node = "toeflex_processing_node.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/toeflex_processing_node"]

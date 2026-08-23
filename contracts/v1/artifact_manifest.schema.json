@@ -1,0 +1,233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://toeflex.dev/contracts/v1/artifact_manifest.schema.json",
+  "title": "TOEFLex Artifact Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "contract_type": { "const": "artifact_manifest" },
+    "schema_version": { "const": "1.0.0" },
+    "result_id": { "$ref": "#/$defs/identifier" },
+    "job_id": { "$ref": "#/$defs/identifier" },
+    "attempt_id": { "$ref": "#/$defs/identifier" },
+    "trace": { "$ref": "#/$defs/trace" },
+    "idempotency": { "$ref": "#/$defs/idempotency" },
+    "status": { "enum": ["complete", "failed"] },
+    "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } },
+    "source_evidence": { "type": "array", "items": { "$ref": "#/$defs/source_evidence" } },
+    "quality_findings": { "type": "array", "items": { "$ref": "#/$defs/quality_finding" } },
+    "progress": { "$ref": "#/$defs/progress" },
+    "model_versions": { "type": "array", "items": { "$ref": "#/$defs/version" } },
+    "runtime_versions": { "type": "array", "items": { "$ref": "#/$defs/version" } },
+    "started_at": { "type": "string", "format": "date-time" },
+    "completed_at": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] },
+    "failure": { "anyOf": [{ "$ref": "#/$defs/error_outcome" }, { "type": "null" }] },
+    "manifest_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] }
+  },
+  "required": [
+    "contract_type",
+    "schema_version",
+    "result_id",
+    "job_id",
+    "attempt_id",
+    "trace",
+    "idempotency",
+    "status",
+    "progress",
+    "started_at"
+  ],
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "complete" } }, "required": ["status"] },
+      "then": {
+        "required": ["artifacts", "completed_at"],
+        "properties": {
+          "artifacts": { "minItems": 1 },
+          "progress": { "$ref": "#/$defs/complete_progress" }
+        },
+        "not": { "required": ["failure"] }
+      }
+    },
+    {
+      "if": { "properties": { "status": { "const": "failed" } }, "required": ["status"] },
+      "then": { "required": ["failure"] }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+    },
+    "version_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+:/-]{0,127}$"
+    },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trace_id": { "$ref": "#/$defs/identifier" },
+        "span_id": { "$ref": "#/$defs/identifier" },
+        "parent_span_id": { "$ref": "#/$defs/identifier" }
+      },
+      "required": ["trace_id", "span_id"]
+    },
+    "idempotency": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[^\\s]+$" },
+        "scope": { "$ref": "#/$defs/identifier" }
+      },
+      "required": ["key", "scope"]
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": { "$ref": "#/$defs/identifier" },
+        "artifact_type": { "$ref": "#/$defs/identifier" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "evidence_ids": { "type": "array", "items": { "$ref": "#/$defs/identifier" } }
+      },
+      "required": ["artifact_id", "artifact_type", "sha256", "size_bytes"]
+    },
+    "progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "processed_units": { "type": "integer", "minimum": 0 },
+        "total_units": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["processed_units", "total_units"]
+    },
+    "complete_progress": {
+      "allOf": [
+        { "$ref": "#/$defs/progress" },
+        { "description": "Typed validation requires processed_units equal total_units." }
+      ]
+    },
+    "version": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "version": { "$ref": "#/$defs/version_text" }
+      },
+      "required": ["name", "version"]
+    },
+    "locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["page", "page_region", "time_range", "byte_range", "document_range", "other"] },
+        "page": { "type": "integer", "minimum": 1 },
+        "start_ms": { "type": "integer", "minimum": 0 },
+        "end_ms": { "type": "integer", "minimum": 0 },
+        "start_offset": { "type": "integer", "minimum": 0 },
+        "end_offset": { "type": "integer", "minimum": 0 },
+        "x": { "type": "number", "minimum": 0 },
+        "y": { "type": "number", "minimum": 0 },
+        "width": { "type": "number", "exclusiveMinimum": 0 },
+        "height": { "type": "number", "exclusiveMinimum": 0 },
+        "label": { "$ref": "#/$defs/identifier" }
+      },
+      "required": ["kind"]
+    },
+    "source_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": { "$ref": "#/$defs/identifier" },
+        "asset_id": { "$ref": "#/$defs/identifier" },
+        "source_sha256": { "$ref": "#/$defs/sha256" },
+        "locator": { "$ref": "#/$defs/locator" }
+      },
+      "required": ["evidence_id", "asset_id", "source_sha256", "locator"]
+    },
+    "diagnostic_value": {
+      "anyOf": [
+        { "type": "string", "maxLength": 512 },
+        { "type": "integer" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "$ref": "#/$defs/diagnostic_object" },
+        { "type": "array", "items": { "$ref": "#/$defs/diagnostic_value" } },
+        { "type": "null" }
+      ]
+    },
+    "diagnostic_object": {
+      "type": "object",
+      "propertyNames": { "pattern": "^(?!(?:.*_)?(?:raw|private|content|text|transcript|response|answer|prompt|payload|body|media|source)(?:_.*)?$).+$" },
+      "additionalProperties": { "$ref": "#/$defs/diagnostic_value" }
+    },
+    "error_outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contract_type": { "const": "error_outcome" },
+        "schema_version": { "const": "1.0.0" },
+        "error_id": { "$ref": "#/$defs/identifier" },
+        "trace": { "$ref": "#/$defs/trace" },
+        "classification": { "enum": ["validation", "version_mismatch", "authorization", "not_found", "conflict", "review_required", "unsupported", "resource_exhaustion", "timeout", "dependency", "internal"] },
+        "code": { "$ref": "#/$defs/identifier" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "retryable": { "type": "boolean" },
+        "details": { "$ref": "#/$defs/diagnostic_object" },
+        "occurred_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["contract_type", "schema_version", "error_id", "trace", "classification", "code", "message", "retryable", "occurred_at"]
+    },
+    "quality_finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contract_type": { "const": "quality_finding" },
+        "schema_version": { "const": "1.0.0" },
+        "finding_id": { "$ref": "#/$defs/identifier" },
+        "trace": { "$ref": "#/$defs/trace" },
+        "category": { "enum": ["missing", "ambiguous", "conflicting", "duplicate", "degraded", "unsupported", "other"] },
+        "severity": { "enum": ["info", "warning", "blocking"] },
+        "state": { "enum": ["open", "resolved", "accepted"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "evidence_ids": { "type": "array", "items": { "$ref": "#/$defs/identifier" } },
+        "asset_ids": { "type": "array", "items": { "$ref": "#/$defs/identifier" } },
+        "details": { "$ref": "#/$defs/diagnostic_object" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "resolved_at": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] },
+        "resolution_note": { "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 512 }, { "type": "null" }] }
+      },
+      "required": ["contract_type", "schema_version", "finding_id", "trace", "category", "severity", "state", "summary", "created_at"],
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "enum": ["resolved", "accepted"] } }, "required": ["state"] },
+          "then": { "required": ["resolved_at", "resolution_note"] }
+        },
+        {
+          "if": { "properties": { "state": { "const": "open" } }, "required": ["state"] },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["resolved_at"],
+                  "properties": { "resolved_at": { "not": { "type": "null" } } }
+                },
+                {
+                  "required": ["resolution_note"],
+                  "properties": { "resolution_note": { "not": { "type": "null" } } }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}
