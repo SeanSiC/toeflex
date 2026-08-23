@@ -22,4 +22,3 @@ toeflex-cloud = "toeflex_cloud.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/toeflex_cloud"]
-

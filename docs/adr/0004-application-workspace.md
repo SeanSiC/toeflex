@@ -21,4 +21,3 @@ The Phase F host provided Python 3.14.6, `uv` 0.12.0, Node.js 22.23.1, and `pnpm
 ## Consequences
 
 Cloud and Processing Node code can share versioned contracts while remaining separate distributions. The web client consumes machine-readable contracts rather than Python implementation types. Python and JavaScript have separate locked dependency graphs, so the aggregate command must verify both.
-

@@ -20,4 +20,3 @@ Canonical ownership, authorization, versioning, audit, and job state require rel
 ## Consequences
 
 No canonical or authorization fact may depend on object metadata, vector availability, or an in-memory queue. SQLite proves migration and adapter contracts locally but does not stand in for PostgreSQL concurrency, row isolation, or operational acceptance; those require a later PostgreSQL integration environment before production use.
-

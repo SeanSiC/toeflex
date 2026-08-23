@@ -19,4 +19,3 @@ uv run python tools/run_foundation_gate.py
 ```
 
 The exact command surface and the evidence actually executed in Phase F are recorded in `docs/development/development-baseline.md`. Real source material under `sample_data/` is read-only and untracked.
-

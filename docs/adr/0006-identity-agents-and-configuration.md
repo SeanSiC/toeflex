@@ -19,4 +19,3 @@ The Product Spec fixes roles and publication authority but intentionally defers 
 ## Consequences
 
 Identity and model providers remain replaceable true external seams. The absence of an Agent framework is deliberate: Slice 5 must choose one only if a runnable typed-tool spike demonstrates value without widening authority.
-

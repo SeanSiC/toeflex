@@ -19,4 +19,3 @@ Apple Silicon and NVIDIA workers may require different acceleration runtimes, bu
 ## Consequences
 
 Phase F can verify deployable separation and schema compatibility without claiming model-runtime parity. Exact OCR, ASR, layout, embedding, and vision-language runtimes remain blocked on the benchmarks and acceptance corpora assigned to later Slices.
-

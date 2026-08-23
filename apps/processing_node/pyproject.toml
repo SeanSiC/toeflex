@@ -17,4 +17,3 @@ toeflex-processing-node = "toeflex_processing_node.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/toeflex_processing_node"]
-
