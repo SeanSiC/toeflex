@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "toeflex-contracts"
+version = "0.1.0"
+description = "Versioned, vendor-neutral TOEFLex job and artifact contracts"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    # Pydantic supplies strict typed validation and deterministic JSON Schema
+    # generation without coupling contracts to a model or transport vendor.
+    "pydantic>=2.11,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/toeflex_contracts"]
+include = ["src/toeflex_contracts/schemas/**/*.json"]

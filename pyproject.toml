@@ -1,0 +1,54 @@
+[project]
+name = "toeflex-workspace"
+version = "0.1.0"
+description = "TOEFLex modular-monolith and Processing Node workspace"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "toeflex-cloud",
+    "toeflex-contracts",
+    "toeflex-foundation",
+    "toeflex-processing-node",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.17,<2",
+    "pytest>=8.4,<9",
+    "pytest-cov>=6.2,<7",
+    "ruff>=0.12,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+    "apps/cloud_control_plane",
+    "apps/processing_node",
+    "packages/contracts",
+    "packages/foundation",
+]
+
+[tool.uv.sources]
+toeflex-cloud = { workspace = true }
+toeflex-contracts = { workspace = true }
+toeflex-foundation = { workspace = true }
+toeflex-processing-node = { workspace = true }
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unreachable = true
+exclude = ["apps/cloud_control_plane/migrations/versions"]
