@@ -11,7 +11,25 @@ from alembic.config import Config
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = REPOSITORY_ROOT / "apps" / "cloud_control_plane" / "alembic.ini"
-EXPECTED_TABLES = {"alembic_version", "projection_outbox", "schema_metadata"}
+EXPECTED_TABLES = {
+    "alembic_version",
+    "assessment_items",
+    "content_lifecycle_events",
+    "content_version_lifecycle_heads",
+    "content_versions",
+    "learning_sessions",
+    "learning_session_plans",
+    "mastery_estimates",
+    "practice_attempts",
+    "practice_evaluations",
+    "projection_outbox",
+    "review_plans",
+    "schema_metadata",
+    "slice1_audit_events",
+    "source_assets",
+    "source_packages",
+    "structured_drafts",
+}
 
 
 def _config(database_url: str) -> Config:

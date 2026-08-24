@@ -3,7 +3,7 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, event, pool
 
 config = context.config
 if config.config_file_name is not None:
@@ -25,6 +25,14 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+    if connectable.dialect.name == "sqlite":
+        event.listen(
+            connectable,
+            "connect",
+            lambda dbapi_connection, _connection_record: dbapi_connection.execute(
+                "PRAGMA foreign_keys=ON"
+            ),
+        )
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
