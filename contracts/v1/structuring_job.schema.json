@@ -15,11 +15,13 @@
     "source_package_id": { "$ref": "#/$defs/identifier" },
     "task_type": { "const": "structuring" },
     "quality_profile": { "enum": ["discovery", "publication"] },
+    "quality_profile_version": { "const": "1.0.0" },
     "required_capabilities": {
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/identifier" }
     },
+    "input_schema_version": { "const": "1.0.0" },
     "artifact_schema_version": { "const": "1.0.0" },
     "input_assets": {
       "type": "array",
@@ -31,7 +33,11 @@
     "retention": { "$ref": "#/$defs/retention" },
     "source_manifest_sha256": {
       "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
-    }
+    },
+    "lease": { "$ref": "#/$defs/lease" },
+    "attempt": { "$ref": "#/$defs/attempt" },
+    "input_access": { "$ref": "#/$defs/task_access" },
+    "output_access": { "$ref": "#/$defs/task_access" }
   },
   "required": [
     "contract_type",
@@ -44,12 +50,18 @@
     "source_package_id",
     "task_type",
     "quality_profile",
+    "quality_profile_version",
     "required_capabilities",
+    "input_schema_version",
     "artifact_schema_version",
     "input_assets",
     "requested_at",
     "lease_deadline",
-    "retention"
+    "retention",
+    "lease",
+    "attempt",
+    "input_access",
+    "output_access"
   ],
   "allOf": [
     {
@@ -106,6 +118,91 @@
         "temporary_data_ttl_seconds": { "type": "integer", "minimum": 1, "maximum": 31536000 }
       },
       "required": ["cleanup_required", "temporary_data_ttl_seconds"]
+    },
+    "lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lease_id": { "$ref": "#/$defs/identifier" },
+        "issued_at": { "type": "string", "format": "date-time" },
+        "deadline": { "type": "string", "format": "date-time" },
+        "heartbeat_interval_seconds": {
+          "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 86400 }, { "type": "null" }]
+        }
+      },
+      "required": ["lease_id", "issued_at", "deadline"]
+    },
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": { "$ref": "#/$defs/identifier" },
+        "number": { "type": "integer", "minimum": 1, "default": 1 }
+      },
+      "required": ["attempt_id"]
+    },
+    "task_access": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "access_id": { "$ref": "#/$defs/identifier" },
+        "access_type": { "enum": ["input", "output"] },
+        "operation": { "enum": ["read", "write"] },
+        "institution_scope_id": { "$ref": "#/$defs/identifier" },
+        "source_package_id": { "$ref": "#/$defs/identifier" },
+        "issued_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "scope": { "const": "task", "default": "task" },
+        "asset_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/identifier" },
+          "default": []
+        },
+        "artifact_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/identifier" },
+          "default": []
+        }
+      },
+      "required": [
+        "access_id",
+        "access_type",
+        "operation",
+        "institution_scope_id",
+        "source_package_id",
+        "issued_at",
+        "expires_at"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "access_type": { "const": "input" } },
+            "required": ["access_type"]
+          },
+          "then": {
+            "properties": {
+              "operation": { "const": "read" },
+              "asset_ids": { "minItems": 1 },
+              "artifact_ids": { "maxItems": 0 }
+            },
+            "required": ["operation", "asset_ids"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "access_type": { "const": "output" } },
+            "required": ["access_type"]
+          },
+          "then": {
+            "properties": {
+              "operation": { "const": "write" },
+              "artifact_ids": { "minItems": 1 },
+              "asset_ids": { "maxItems": 0 }
+            },
+            "required": ["operation", "artifact_ids"]
+          }
+        }
+      ]
     }
   }
 }

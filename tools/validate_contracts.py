@@ -12,6 +12,7 @@ CONTRACT_NAMES = (
     "run_manifest",
     "quality_finding",
     "error_outcome",
+    "processing_node_capability",
 )
 
 
@@ -50,6 +51,18 @@ def validate_schema(name: str) -> None:
     if not isinstance(definitions, Mapping):
         raise ValueError(f"{name}: local definitions are missing")
     for value in _walk(document):
+        if value.get("type") == "object" and value.get("additionalProperties") is True:
+            # Diagnostic objects intentionally permit bounded, non-content
+            # metadata and are guarded by their propertyNames pattern.
+            if "propertyNames" not in value:
+                raise ValueError(f"{name}: object definitions must reject extra fields")
+        if (
+            value.get("type") == "object"
+            and "properties" in value
+            and "additionalProperties" not in value
+            and "allOf" not in value
+        ):
+            raise ValueError(f"{name}: object definitions must declare extra-field policy")
         reference = value.get("$ref")
         if reference is None:
             continue
@@ -57,6 +70,31 @@ def validate_schema(name: str) -> None:
             raise ValueError(f"{name}: unsupported schema reference")
         if reference.removeprefix("#/$defs/") not in definitions:
             raise ValueError(f"{name}: unresolved schema reference {reference}")
+
+    expected_fields = {
+        "structuring_job": {
+            "quality_profile_version",
+            "input_schema_version",
+            "input_access",
+            "output_access",
+        },
+        "artifact_manifest": {
+            "institution_scope_id",
+            "source_package_id",
+            "source_assets",
+            "source_evidence",
+            "cleanup",
+        },
+        "processing_node_capability": {
+            "profile_version",
+            "capabilities",
+            "input_schema_versions",
+            "artifact_schema_versions",
+        },
+    }.get(name, set())
+    missing_fields = expected_fields - set(properties)
+    if missing_fields:
+        raise ValueError(f"{name}: finalized contract fields are missing: {sorted(missing_fields)}")
 
 
 def main() -> int:

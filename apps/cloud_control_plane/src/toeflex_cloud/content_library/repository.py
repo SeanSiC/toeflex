@@ -30,6 +30,8 @@ from .domain import (
     SourceAsset,
     SourcePackage,
     StructuredDraft,
+    StructuringDraftConversion,
+    StructuringDraftReceipt,
 )
 
 
@@ -68,6 +70,17 @@ class ContentRepository(Protocol):
         *,
         audit_event: ContentLifecycleEvent,
     ) -> ContentBundle: ...
+
+    def store_structuring_draft(
+        self,
+        receipt: StructuringDraftReceipt,
+    ) -> StructuringDraftReceipt: ...
+
+    def get_structuring_draft(
+        self,
+        result_id: str,
+        institution_id: str,
+    ) -> StructuringDraftReceipt: ...
 
     def get_bundle(
         self,
@@ -251,6 +264,23 @@ class SQLAlchemyContentRepository:
         if any(asset_id not in assets for asset_id in finding.asset_ids):
             raise ValueError("quality findings must reference known source assets")
 
+    @classmethod
+    def _validate_conversion(cls, conversion: StructuringDraftConversion) -> None:
+        assets = {asset.source_asset_id: asset for asset in conversion.source_assets}
+        evidence_by_id: dict[str, SourceEvidence] = {}
+        draft = conversion.structured_draft
+        for evidence in draft.source_evidence:
+            cls._validate_evidence(evidence, assets, evidence_by_id)
+        evidence_ids = set(evidence_by_id)
+        for raw_value in draft.raw_values:
+            if any(item not in evidence_ids for item in raw_value.evidence_ids):
+                raise ValueError("draft raw values must reference exact source evidence")
+        for model_value in draft.model_values:
+            if any(item not in evidence_ids for item in model_value.evidence_ids):
+                raise ValueError("draft model values must reference exact source evidence")
+        for finding in draft.quality_findings:
+            cls._validate_finding(finding, evidence_by_id, assets)
+
     @staticmethod
     def _content_row(conn: Connection, content_version_id: str, version: int) -> RowMapping | None:
         result = conn.execute(
@@ -264,6 +294,37 @@ class SQLAlchemyContentRepository:
             {"content_version_id": content_version_id, "version": version},
         )
         return result.mappings().first()
+
+    @staticmethod
+    def _structuring_receipt_row(
+        conn: Connection,
+        *,
+        result_id: str | None = None,
+        institution_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> RowMapping | None:
+        if result_id is not None:
+            statement = (
+                "SELECT result_id, institution_id, idempotency_key, payload_json "
+                "FROM structuring_result_drafts WHERE result_id = :result_id"
+            )
+            values: dict[str, object] = {"result_id": result_id}
+            if institution_id is not None:
+                statement += " AND institution_id = :institution_id"
+                values["institution_id"] = institution_id
+        elif institution_id is not None and idempotency_key is not None:
+            statement = (
+                "SELECT result_id, institution_id, idempotency_key, payload_json "
+                "FROM structuring_result_drafts WHERE institution_id = :institution_id "
+                "AND idempotency_key = :idempotency_key"
+            )
+            values = {
+                "institution_id": institution_id,
+                "idempotency_key": idempotency_key,
+            }
+        else:
+            raise ValueError("receipt lookup requires an exact identity")
+        return conn.execute(text(statement), values).mappings().first()
 
     @staticmethod
     def _event_row_by_idempotency(
@@ -666,6 +727,138 @@ class SQLAlchemyContentRepository:
                 "payload_json": _model_json(event),
             },
         )
+
+    def store_structuring_draft(
+        self,
+        receipt: StructuringDraftReceipt,
+    ) -> StructuringDraftReceipt:
+        """Atomically persist a Processing Node result as a review-only draft."""
+
+        conversion = receipt.conversion
+        self._validate_conversion(conversion)
+        package = conversion.source_package
+        draft = conversion.structured_draft
+        if receipt.institution_id != package.institution_id:
+            raise RepositoryConflict
+        try:
+            with self._engine.begin() as conn:
+                existing_row = self._structuring_receipt_row(
+                    conn,
+                    result_id=receipt.result_id,
+                )
+                if existing_row is not None:
+                    existing = _parse(StructuringDraftReceipt, existing_row["payload_json"])
+                    if existing.model_copy(update={"accepted_at": receipt.accepted_at}) != receipt:
+                        raise RepositoryConflict
+                    return existing
+                idempotent_row = self._structuring_receipt_row(
+                    conn,
+                    institution_id=receipt.institution_id,
+                    idempotency_key=receipt.idempotency_key,
+                )
+                if idempotent_row is not None:
+                    raise RepositoryConflict
+
+                existing_package = self._existing_model(
+                    conn,
+                    "source_packages",
+                    "source_package_id",
+                    package.source_package_id,
+                    package.version,
+                    SourcePackage,
+                )
+                if existing_package is not None and existing_package != package:
+                    raise RepositoryConflict
+                if existing_package is None:
+                    self._insert_package(conn, package)
+
+                for asset in conversion.source_assets:
+                    existing_asset = self._existing_model(
+                        conn,
+                        "source_assets",
+                        "source_asset_id",
+                        asset.source_asset_id,
+                        asset.version,
+                        SourceAsset,
+                    )
+                    if existing_asset is not None and existing_asset != asset:
+                        raise RepositoryConflict
+                    if existing_asset is None:
+                        self._insert_asset(conn, asset, package.institution_id, package.version)
+
+                existing_draft = self._existing_model(
+                    conn,
+                    "structured_drafts",
+                    "structured_draft_id",
+                    draft.structured_draft_id,
+                    draft.version,
+                    StructuredDraft,
+                )
+                if existing_draft is not None and existing_draft != draft:
+                    raise RepositoryConflict
+                if existing_draft is None:
+                    self._insert_draft(conn, draft, package.institution_id, package.version)
+
+                manifest = conversion.result_manifest
+                conn.execute(
+                    text(
+                        "INSERT INTO structuring_result_drafts "
+                        "(result_id, institution_id, job_id, attempt_id, source_package_id, "
+                        "source_package_version, structured_draft_id, structured_draft_version, "
+                        "structured_artifact_id, structured_artifact_sha256, manifest_sha256, "
+                        "accepted_by_user_id, trace_id, idempotency_key, accepted_at, "
+                        "payload_json) "
+                        "VALUES (:result_id, :institution_id, :job_id, :attempt_id, "
+                        ":source_package_id, :source_package_version, :structured_draft_id, "
+                        ":structured_draft_version, :structured_artifact_id, "
+                        ":structured_artifact_sha256, :manifest_sha256, :accepted_by_user_id, "
+                        ":trace_id, :idempotency_key, :accepted_at, :payload_json)"
+                    ),
+                    {
+                        "result_id": receipt.result_id,
+                        "institution_id": receipt.institution_id,
+                        "job_id": manifest.job_id,
+                        "attempt_id": manifest.attempt_id,
+                        "source_package_id": package.source_package_id,
+                        "source_package_version": package.version,
+                        "structured_draft_id": draft.structured_draft_id,
+                        "structured_draft_version": draft.version,
+                        "structured_artifact_id": conversion.structured_artifact_id,
+                        "structured_artifact_sha256": conversion.structured_artifact_sha256,
+                        "manifest_sha256": conversion.manifest_sha256,
+                        "accepted_by_user_id": receipt.accepted_by_user_id,
+                        "trace_id": receipt.trace_id,
+                        "idempotency_key": receipt.idempotency_key,
+                        "accepted_at": _timestamp(receipt.accepted_at),
+                        "payload_json": _model_json(receipt),
+                    },
+                )
+                return receipt
+        except IntegrityError as exc:
+            raise RepositoryConflict from exc
+
+    def get_structuring_draft(
+        self,
+        result_id: str,
+        institution_id: str,
+    ) -> StructuringDraftReceipt:
+        """Return a result draft only within its exact Institution scope."""
+
+        result = _scoped_identifier(result_id)
+        institution = _scoped_identifier(institution_id)
+        with self._engine.connect() as conn:
+            row = self._structuring_receipt_row(
+                conn,
+                result_id=result,
+                institution_id=institution,
+            )
+            if row is None:
+                raise PrivateResourceNotFound
+            receipt = _parse(StructuringDraftReceipt, row["payload_json"])
+            if receipt.result_id != result or receipt.institution_id != institution:
+                raise RepositoryConflict
+            self._validate_conversion(receipt.conversion)
+            return receipt
 
     def store_bundle(
         self,
