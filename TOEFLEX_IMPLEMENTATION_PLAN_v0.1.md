@@ -1,6 +1,6 @@
 # TOEFLex Implementation Plan v0.1
 
-- **Status:** Foundation Gate verified; Slice 1 and later work have not started
+- **Status:** Foundation Gate and Slice 1 Gate verified; Slice 2 and later work have not started
 - **Last updated:** 2026-08-24
 - **Requirements source of truth:** [TOEFLEX_PRODUCT_SPEC_v0.1.md](./TOEFLEX_PRODUCT_SPEC_v0.1.md)
 - **Architecture baseline:** [TOEFLEX_SYSTEM_ARCHITECTURE_v0.1.md](./TOEFLEX_SYSTEM_ARCHITECTURE_v0.1.md)
@@ -922,6 +922,6 @@ Stop the active Slice and request a decision when any of the following occurs:
 
 ## 18. Next execution milestone
 
-Phase F completed on 2026-08-24 with the remote/local provenance, accepted technology decisions, locked command surface, ignore and fixture policy, contract and module layout, migration checks, atomic sample run, real-sample preflight, and Foundation Gate evidence recorded in `docs/development/` and ignored Gate manifests.
+Phase F completed on 2026-08-24 with the remote/local provenance, accepted technology decisions, locked command surface, ignore and fixture policy, contract and module layout, migration checks, atomic sample run, real-sample preflight, and Foundation Gate evidence recorded in `docs/development/` and ignored Gate manifests. Slice 1 completed on 2026-08-24 with the controlled institution-private Reading loop, exact-version persistence and replay, deterministic evaluation and learner-state feedback, durable audit metadata, idempotent atomic UAT, and Gate S1 evidence recorded in `docs/development/slice1-baseline.md` and ignored Gate manifests.
 
-The next separately authorized implementation session may execute **Slice 1 only**. It must reuse the established module and artifact interfaces and must not add real Processing Node model work, agents, vector retrieval, public-content promotion, four-skill scope, or full web experiences.
+The next separately authorized implementation session may execute **Slice 2 only**. It must reuse the established module and artifact interfaces and may add only the typed Processing Node contract and real Reading structuring work defined by Slice 2; agents, vector retrieval, public-content promotion, four-skill scope, and full web experiences remain out of scope.

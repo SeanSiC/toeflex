@@ -93,6 +93,7 @@ def run_gate(
     checks: Sequence[GateCheck],
     required_inputs: Sequence[Path],
     inject_failure: str | None = None,
+    gate_name: str = "foundation",
 ) -> int:
     run_id = str(uuid.uuid4())
     started_at = datetime.now(UTC)
@@ -131,7 +132,7 @@ def run_gate(
     payload: dict[str, object] = {
         "schema_version": "1.0.0",
         "run_id": run_id,
-        "gate": "foundation",
+        "gate": gate_name,
         "status": status,
         "complete": status == "passed",
         "started_at": started_at.isoformat(),
@@ -144,7 +145,7 @@ def run_gate(
         "checks": [asdict(result) for result in results],
     }
     _publish_manifest(output, payload)
-    print(f"foundation gate: {status}; manifest={output}")
+    print(f"{gate_name} gate: {status}; manifest={output}")
     return 0 if status == "passed" else 1
 
 

@@ -14,9 +14,9 @@ On conflict, the Product Spec wins. Correct the Plan or implementation; do not s
 
 ## Current Repository State
 
-Phase F is implemented and verified at the Foundation Gate. The repository now contains locked Python and web workspaces, separate cloud-control-plane and Processing Node deployables, versioned contracts, local persistence substitutes, migrations, deterministic tests, and an atomic Gate runner. The next possible milestone is Slice 1, but it remains separately authorized work and must not begin merely because the Foundation Gate passed.
+Phase F and Slice 1 are implemented and verified through Gate S1. The repository now includes the locked Foundation workspace plus the controlled institution-private Reading loop, relational Slice 1 persistence, deterministic evaluation and learner-state feedback, durable audit metadata, controlled atomic UAT, and the Gate S1 runner. The next possible milestone is Slice 2, but it remains separately authorized work and must not begin merely because Gate S1 passed.
 
-The verified command surface is documented in `docs/development/development-baseline.md`. The aggregate command is `uv run python tools/dev.py check`; the Gate command is `uv run python tools/run_foundation_gate.py`. Do not present commands for later Slices as current tooling.
+The verified command surface is documented in `docs/development/development-baseline.md` and `docs/development/slice1-baseline.md`. The aggregate command is `uv run python tools/dev.py check`; the Gate commands are `uv run python tools/run_foundation_gate.py` and `uv run python tools/run_slice1_gate.py`. Do not present commands for later Slices as current tooling.
 
 `sample_data/` contains approximately 65 GB of authorized real source material. Treat it as read-only. Never move, delete, rewrite, unpack into, stage, commit, or publish it. Keep `.DS_Store`, downloaded models, credentials, local databases, caches, learner media, transcripts, and UAT output untracked. Use small synthetic or explicitly sanitized committed fixtures; keep real-sample UAT output ignored and observable through manifests.
 

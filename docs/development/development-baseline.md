@@ -1,6 +1,6 @@
 # Phase F Development Baseline
 
-This document records the command surface and technology evidence actually exercised for the TOEFLex Foundation Gate. It is not evidence for any later Slice or for production deployment.
+This document records the command surface and technology evidence actually exercised for the TOEFLex Foundation Gate. It is not evidence for any later Slice or for production deployment; Gate S1 evidence is recorded separately in `docs/development/slice1-baseline.md`.
 
 ## Locked toolchain
 
