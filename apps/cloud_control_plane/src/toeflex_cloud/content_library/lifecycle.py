@@ -16,8 +16,17 @@ from toeflex_cloud.identity_institution.authorization import (
     PrivateResourceNotFound,
 )
 
-from .domain import ContentLifecycleEvent, ContentState, ContentVersion
+from .domain import (
+    AssessmentItem,
+    ContentLifecycleEvent,
+    ContentState,
+    ContentVersion,
+    StructuredDraft,
+    StructuringDraftConversion,
+    StructuringDraftReceipt,
+)
 from .repository import ContentBundle, ContentRepository, RepositoryConflict
+from .structuring import StructuringConversionError, validate_reviewed_draft
 
 LifecycleAction = Literal[
     "accept",
@@ -172,6 +181,60 @@ class ContentLibrary:
             return self._repository.store_bundle(bundle, audit_event=event)
         except RepositoryConflict as exc:
             raise LifecycleConflict from exc
+
+    def accept_structuring_result(
+        self,
+        context: ActorContext,
+        conversion: StructuringDraftConversion,
+    ) -> StructuringDraftReceipt:
+        """Persist an exact Processing Node result without creating canonical content."""
+
+        self._authorization.authorize(
+            context,
+            PrivateAction.SUBMIT,
+            resource_institution_id=conversion.source_package.institution_id,
+        )
+        receipt = StructuringDraftReceipt(
+            conversion=conversion,
+            accepted_by_user_id=context.actor_user_id,
+            trace_id=context.trace_id,
+            idempotency_key=context.idempotency_key,
+            accepted_at=self._clock(),
+        )
+        try:
+            return self._repository.store_structuring_draft(receipt)
+        except RepositoryConflict as exc:
+            raise LifecycleConflict from exc
+
+    def accept_reviewed_structuring_content(
+        self,
+        context: ActorContext,
+        result_id: str,
+        reviewed_draft: StructuredDraft,
+        assessment_item: AssessmentItem,
+        content_version: ContentVersion,
+    ) -> ContentBundle:
+        """Bind explicit human-reviewed canonical input into the Slice 1 lifecycle."""
+
+        receipt = self._repository.get_structuring_draft(
+            result_id,
+            context.institution_id,
+        )
+        try:
+            validate_reviewed_draft(
+                receipt.conversion.structured_draft,
+                reviewed_draft,
+            )
+        except StructuringConversionError as exc:
+            raise LifecycleConflict from exc
+        bundle = ContentBundle(
+            source_package=receipt.conversion.source_package,
+            source_assets=receipt.conversion.source_assets,
+            structured_draft=reviewed_draft,
+            assessment_item=assessment_item,
+            content_version=content_version,
+        )
+        return self.accept_controlled_input(context, bundle)
 
     def _approval_exists(self, content: ContentVersion, institution_id: str) -> bool:
         history = self._repository.events(

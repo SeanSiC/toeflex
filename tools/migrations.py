@@ -22,6 +22,7 @@ EXPECTED_TABLES = {
     "mastery_estimates",
     "practice_attempts",
     "practice_evaluations",
+    "processing_nodes",
     "projection_outbox",
     "review_plans",
     "schema_metadata",
@@ -29,6 +30,10 @@ EXPECTED_TABLES = {
     "source_assets",
     "source_packages",
     "structured_drafts",
+    "structuring_attempts",
+    "structuring_job_events",
+    "structuring_jobs",
+    "structuring_result_drafts",
 }
 
 

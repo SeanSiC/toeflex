@@ -13,12 +13,27 @@
     "trace": { "$ref": "#/$defs/trace" },
     "idempotency": { "$ref": "#/$defs/idempotency" },
     "status": { "enum": ["complete", "failed"] },
+    "institution_scope_id": { "$ref": "#/$defs/identifier" },
+    "source_package_id": { "$ref": "#/$defs/identifier" },
+    "source_assets": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/source_asset" }
+    },
+    "input_schema_version": { "const": "1.0.0" },
+    "artifact_schema_version": { "const": "1.0.0" },
+    "quality_profile": { "enum": ["discovery", "publication"] },
+    "quality_profile_version": { "const": "1.0.0" },
+    "source_manifest_sha256": {
+      "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+    },
     "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } },
     "source_evidence": { "type": "array", "items": { "$ref": "#/$defs/source_evidence" } },
     "quality_findings": { "type": "array", "items": { "$ref": "#/$defs/quality_finding" } },
     "progress": { "$ref": "#/$defs/progress" },
     "model_versions": { "type": "array", "items": { "$ref": "#/$defs/version" } },
     "runtime_versions": { "type": "array", "items": { "$ref": "#/$defs/version" } },
+    "cleanup": { "$ref": "#/$defs/cleanup" },
     "started_at": { "type": "string", "format": "date-time" },
     "completed_at": { "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }] },
     "failure": { "anyOf": [{ "$ref": "#/$defs/error_outcome" }, { "type": "null" }] },
@@ -33,24 +48,37 @@
     "trace",
     "idempotency",
     "status",
+    "institution_scope_id",
+    "source_package_id",
+    "source_assets",
+    "input_schema_version",
+    "artifact_schema_version",
+    "quality_profile",
+    "quality_profile_version",
     "progress",
+    "cleanup",
     "started_at"
   ],
   "allOf": [
     {
       "if": { "properties": { "status": { "const": "complete" } }, "required": ["status"] },
       "then": {
-        "required": ["artifacts", "completed_at"],
+        "required": ["artifacts", "completed_at", "source_evidence"],
         "properties": {
           "artifacts": { "minItems": 1 },
+          "source_evidence": { "minItems": 1 },
           "progress": { "$ref": "#/$defs/complete_progress" }
         },
-        "not": { "required": ["failure"] }
+        "not": { "required": ["failure"] },
+        "description": "Typed validation also requires successful cleanup evidence."
       }
     },
     {
       "if": { "properties": { "status": { "const": "failed" } }, "required": ["status"] },
-      "then": { "required": ["failure"] }
+      "then": {
+        "required": ["failure"],
+        "properties": { "failure": { "not": { "type": "null" } } }
+      }
     }
   ],
   "$defs": {
@@ -98,6 +126,15 @@
       },
       "required": ["artifact_id", "artifact_type", "sha256", "size_bytes"]
     },
+    "source_asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "asset_id": { "$ref": "#/$defs/identifier" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      },
+      "required": ["asset_id", "sha256"]
+    },
     "progress": {
       "type": "object",
       "additionalProperties": false,
@@ -122,6 +159,28 @@
       },
       "required": ["name", "version"]
     },
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": { "enum": ["completed", "failed", "not_required"] },
+        "completed_at": {
+          "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+        },
+        "failure": { "anyOf": [{ "$ref": "#/$defs/error_outcome" }, { "type": "null" }] }
+      },
+      "required": ["status"],
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "completed" } } },
+          "then": { "required": ["completed_at"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "failed" } } },
+          "then": { "required": ["failure"] }
+        }
+      ]
+    },
     "locator": {
       "type": "object",
       "additionalProperties": false,
@@ -136,9 +195,112 @@
         "y": { "type": "number", "minimum": 0 },
         "width": { "type": "number", "exclusiveMinimum": 0 },
         "height": { "type": "number", "exclusiveMinimum": 0 },
+        "page_width": { "type": "number", "exclusiveMinimum": 0 },
+        "page_height": { "type": "number", "exclusiveMinimum": 0 },
+        "coordinate_unit": { "enum": ["points", "pixels"] },
+        "coordinate_origin": { "const": "top_left" },
         "label": { "$ref": "#/$defs/identifier" }
       },
-      "required": ["kind"]
+      "required": ["kind"],
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "not": {
+                "anyOf": [
+                  { "required": ["x"] },
+                  { "required": ["y"] },
+                  { "required": ["width"] },
+                  { "required": ["height"] },
+                  { "required": ["page_width"] },
+                  { "required": ["page_height"] },
+                  { "required": ["coordinate_unit"] },
+                  { "required": ["coordinate_origin"] }
+                ]
+              }
+            },
+            {
+              "required": [
+                "x",
+                "y",
+                "width",
+                "height",
+                "page_width",
+                "page_height",
+                "coordinate_unit",
+                "coordinate_origin"
+              ]
+            }
+          ]
+        },
+        {
+          "if": {
+            "properties": { "kind": { "enum": ["page", "page_region"] } },
+            "required": ["kind"]
+          },
+          "then": { "required": ["page"] }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "page_region" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": [
+              "x",
+              "y",
+              "width",
+              "height",
+              "page_width",
+              "page_height",
+              "coordinate_unit",
+              "coordinate_origin"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "time_range" } },
+            "required": ["kind"]
+          },
+          "then": { "required": ["start_ms", "end_ms"] }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "byte_range" } },
+            "required": ["kind"]
+          },
+          "then": { "required": ["start_offset", "end_offset"] }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "document_range" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "anyOf": [
+              { "required": ["start_offset", "end_offset"] },
+              { "required": ["page", "label"] }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "other" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "anyOf": [
+              { "required": ["page"] },
+              { "required": ["start_ms"] },
+              { "required": ["end_ms"] },
+              { "required": ["start_offset"] },
+              { "required": ["end_offset"] },
+              { "required": ["label"] }
+            ]
+          }
+        }
+      ]
     },
     "source_evidence": {
       "type": "object",

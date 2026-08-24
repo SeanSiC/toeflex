@@ -1,6 +1,6 @@
 # TOEFLex Implementation Plan v0.1
 
-- **Status:** Foundation Gate and Slice 1 Gate verified; Slice 2 and later work have not started
+- **Status:** Foundation Gate, Slice 1 Gate, and Slice 2 Gate verified; Slice 3 and later work have not started
 - **Last updated:** 2026-08-24
 - **Requirements source of truth:** [TOEFLEX_PRODUCT_SPEC_v0.1.md](./TOEFLEX_PRODUCT_SPEC_v0.1.md)
 - **Architecture baseline:** [TOEFLEX_SYSTEM_ARCHITECTURE_v0.1.md](./TOEFLEX_SYSTEM_ARCHITECTURE_v0.1.md)
@@ -922,6 +922,6 @@ Stop the active Slice and request a decision when any of the following occurs:
 
 ## 18. Next execution milestone
 
-Phase F completed on 2026-08-24 with the remote/local provenance, accepted technology decisions, locked command surface, ignore and fixture policy, contract and module layout, migration checks, atomic sample run, real-sample preflight, and Foundation Gate evidence recorded in `docs/development/` and ignored Gate manifests. Slice 1 completed on 2026-08-24 with the controlled institution-private Reading loop, exact-version persistence and replay, deterministic evaluation and learner-state feedback, durable audit metadata, idempotent atomic UAT, and Gate S1 evidence recorded in `docs/development/slice1-baseline.md` and ignored Gate manifests.
+Phase F completed on 2026-08-24 with the remote/local provenance, accepted technology decisions, locked command surface, ignore and fixture policy, contract and module layout, migration checks, atomic sample run, real-sample preflight, and Foundation Gate evidence recorded in `docs/development/` and ignored Gate manifests. Slice 1 completed on 2026-08-24 with the controlled institution-private Reading loop, exact-version persistence and replay, deterministic evaluation and learner-state feedback, durable audit metadata, idempotent atomic UAT, and Gate S1 evidence recorded in `docs/development/slice1-baseline.md` and ignored Gate manifests. Slice 2 completed on 2026-08-24 with strict Processing Node and artifact contracts, authenticated outbound orchestration, atomic local execution and cleanup recovery, measured Apple PDFKit/Vision Reading perception, review-only Structured Draft ingestion, exact Source Evidence, deterministic retry and failure coverage, and Gate S2 evidence recorded in `docs/development/slice2-baseline.md` and ignored Gate manifests.
 
-The next separately authorized implementation session may execute **Slice 2 only**. It must reuse the established module and artifact interfaces and may add only the typed Processing Node contract and real Reading structuring work defined by Slice 2; agents, vector retrieval, public-content promotion, four-skill scope, and full web experiences remain out of scope.
+The next separately authorized implementation session may execute **Slice 3 only**. It must reuse the established contracts, module interfaces, read-only source policy, and review boundaries and may add only the reproducible corpus discovery, same-question clustering, review, and planned-scope work defined by Slice 3; publication-ready coverage, agents, public-content promotion, full web experiences, and later-Slice work remain out of scope.

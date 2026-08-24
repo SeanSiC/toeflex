@@ -74,13 +74,41 @@ def job_payload() -> dict[str, object]:
         "source_package_id": "package-001",
         "task_type": "structuring",
         "quality_profile": "publication",
+        "quality_profile_version": CONTRACT_VERSION,
         "required_capabilities": ["document-parse", "layout-analysis"],
+        "input_schema_version": CONTRACT_VERSION,
         "artifact_schema_version": CONTRACT_VERSION,
         "input_assets": [{"asset_id": "asset-001", "sha256": HASH}],
         "requested_at": WHEN,
         "lease_deadline": "2026-08-24T00:30:00Z",
         "retention": {"cleanup_required": True, "temporary_data_ttl_seconds": 3600},
         "source_manifest_sha256": OTHER_HASH,
+        "lease": {
+            "lease_id": "lease-001",
+            "issued_at": WHEN,
+            "deadline": "2026-08-24T00:30:00Z",
+        },
+        "attempt": {"attempt_id": "attempt-001", "number": 1},
+        "input_access": {
+            "access_id": "input-access-001",
+            "access_type": "input",
+            "operation": "read",
+            "institution_scope_id": "institution-001",
+            "source_package_id": "package-001",
+            "issued_at": WHEN,
+            "expires_at": "2026-08-24T00:20:00Z",
+            "asset_ids": ["asset-001"],
+        },
+        "output_access": {
+            "access_id": "output-access-001",
+            "access_type": "output",
+            "operation": "write",
+            "institution_scope_id": "institution-001",
+            "source_package_id": "package-001",
+            "issued_at": WHEN,
+            "expires_at": "2026-08-24T00:20:00Z",
+            "artifact_ids": ["artifact-001"],
+        },
     }
 
 
@@ -94,6 +122,13 @@ def artifact_payload(*, status: str = "complete") -> dict[str, object]:
         "trace": TRACE,
         "idempotency": {"key": "job-001:attempt-001", "scope": "structuring_job"},
         "status": status,
+        "institution_scope_id": "institution-001",
+        "source_package_id": "package-001",
+        "source_assets": [{"asset_id": "asset-001", "sha256": HASH}],
+        "input_schema_version": CONTRACT_VERSION,
+        "artifact_schema_version": CONTRACT_VERSION,
+        "quality_profile": "publication",
+        "quality_profile_version": CONTRACT_VERSION,
         "artifacts": [
             {
                 "artifact_id": "artifact-001",
@@ -115,6 +150,10 @@ def artifact_payload(*, status: str = "complete") -> dict[str, object]:
                     "y": 20,
                     "width": 100,
                     "height": 40,
+                    "page_width": 960,
+                    "page_height": 540,
+                    "coordinate_unit": "points",
+                    "coordinate_origin": "top_left",
                 },
             }
         ],
@@ -122,6 +161,7 @@ def artifact_payload(*, status: str = "complete") -> dict[str, object]:
         "progress": {"processed_units": 1, "total_units": 1},
         "model_versions": [{"name": "structuring-model", "version": "candidate-1"}],
         "runtime_versions": [{"name": "runtime", "version": "2026.08"}],
+        "cleanup": {"status": "completed", "completed_at": LATER},
         "started_at": WHEN,
         "completed_at": LATER,
         "manifest_sha256": OTHER_HASH,
@@ -173,6 +213,21 @@ def set_failed_without_error(payload: dict[str, object]) -> None:
     payload.update({"status": "failed", "error": None})
 
 
+def capability_payload() -> dict[str, object]:
+    return {
+        "contract_type": "processing_node_capability",
+        "schema_version": CONTRACT_VERSION,
+        "node_id": "node-001",
+        "profile_id": "apple-silicon",
+        "profile_version": "1.0.0",
+        "supported_task_types": ["structuring"],
+        "capabilities": ["document-parse", "layout-analysis"],
+        "input_schema_versions": [CONTRACT_VERSION],
+        "artifact_schema_versions": [CONTRACT_VERSION],
+        "quality_profiles": ["discovery", "publication"],
+    }
+
+
 @pytest.mark.parametrize(
     ("name", "payload"),
     [
@@ -181,6 +236,7 @@ def set_failed_without_error(payload: dict[str, object]) -> None:
         ("run_manifest", run_payload()),
         ("quality_finding", quality_payload()),
         ("error_outcome", error_payload()),
+        ("processing_node_capability", capability_payload()),
     ],
 )
 def test_valid_contracts_load_from_json_objects(name: str, payload: dict[str, object]) -> None:
@@ -197,7 +253,14 @@ def test_valid_contracts_load_from_json_objects(name: str, payload: dict[str, ob
 
 @pytest.mark.parametrize(
     "name",
-    ["structuring_job", "artifact_manifest", "run_manifest", "quality_finding", "error_outcome"],
+    [
+        "structuring_job",
+        "artifact_manifest",
+        "run_manifest",
+        "quality_finding",
+        "error_outcome",
+        "processing_node_capability",
+    ],
 )
 def test_committed_v1_schemas_parse_and_pin_version(name: str) -> None:
     schema = schema_document(name)
@@ -210,7 +273,14 @@ def test_committed_v1_schemas_parse_and_pin_version(name: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["structuring_job", "artifact_manifest", "run_manifest", "quality_finding", "error_outcome"],
+    [
+        "structuring_job",
+        "artifact_manifest",
+        "run_manifest",
+        "quality_finding",
+        "error_outcome",
+        "processing_node_capability",
+    ],
 )
 def test_schema_version_mismatch_is_rejected(name: str) -> None:
     payload = {
@@ -219,6 +289,7 @@ def test_schema_version_mismatch_is_rejected(name: str) -> None:
         "run_manifest": run_payload,
         "quality_finding": quality_payload,
         "error_outcome": error_payload,
+        "processing_node_capability": capability_payload,
     }[name]()
     payload["schema_version"] = "2.0.0"
 

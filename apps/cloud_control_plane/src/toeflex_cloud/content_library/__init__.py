@@ -17,6 +17,8 @@ from .domain import (
     SourcePackage,
     Stimulus,
     StructuredDraft,
+    StructuringDraftConversion,
+    StructuringDraftReceipt,
 )
 from .lifecycle import ContentLibrary, LifecycleConflict
 from .repository import (
@@ -27,6 +29,7 @@ from .repository import (
     SQLAlchemyContentRepository,
     SQLiteContentRepository,
 )
+from .structuring import StructuringConversionError, convert_structuring_result
 
 __all__ = [
     "AssessmentItem",
@@ -49,6 +52,10 @@ __all__ = [
     "SourcePackage",
     "Stimulus",
     "StructuredDraft",
+    "StructuringConversionError",
+    "StructuringDraftConversion",
+    "StructuringDraftReceipt",
+    "convert_structuring_result",
     "RelationalContentRepository",
     "RepositoryConflict",
     "SQLAlchemyContentRepository",
