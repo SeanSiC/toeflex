@@ -399,6 +399,7 @@ def generate_question_cluster_candidates(
         clustering_version,
         projection_source_digest,
         f"{similarity_threshold:.12g}",
+        str(upstream_blocker_count),
         *visible_scope_values,
     )
     return QuestionClusterCandidateSet(

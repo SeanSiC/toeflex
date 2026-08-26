@@ -103,3 +103,18 @@ def test_gate_runs_diagnostic_replay_before_final_acceptance(tmp_path: Path) -> 
     assert "--allow-blocked" in checks[2].argv
     assert "--allow-blocked" in checks[3].argv
     assert "--verify-existing" in checks[4].argv
+
+
+def test_gate_threads_review_database_through_every_uat_check(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{(tmp_path / 'review.sqlite3').as_posix()}"
+
+    checks = run_slice3_gate.default_checks(
+        source_root=tmp_path / "corpus",
+        output_root=tmp_path / "uat",
+        run_id="gate-reviewed-uat",
+        database_url=database_url,
+    )
+
+    for check in checks[2:]:
+        assert "--database-url" in check.argv
+        assert database_url in check.argv

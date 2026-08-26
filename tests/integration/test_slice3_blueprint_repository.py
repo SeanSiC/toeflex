@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, create_engine
+from alembic import command
+from sqlalchemy import Engine, create_engine, text
 from toeflex_cloud.corpus_intelligence import (
     BlueprintSectionInput,
     CandidateSubjectType,
@@ -41,7 +43,7 @@ from toeflex_cloud.corpus_intelligence import (
     generate_question_cluster_candidates,
 )
 
-from tools.migrations import apply
+from tools.migrations import _config, apply
 
 
 def _fixture(
@@ -153,6 +155,7 @@ def test_blueprint_repository_replays_and_rejects_conflicting_identity(tmp_path:
     blueprint = derive_corpus_blueprint(
         snapshot_id=snapshot.snapshot_id,
         derivation=derivation,
+        candidate_set_id=candidate_set.candidate_set_id,
         clusters=clusters.list_clusters(snapshot.snapshot_id),
         memberships=clusters.list_memberships(snapshot.snapshot_id),
         decisions=clusters.list_decisions(snapshot.snapshot_id),
@@ -178,6 +181,7 @@ def test_blueprint_repository_replays_and_rejects_conflicting_identity(tmp_path:
     fabricated_denominator = derive_corpus_blueprint(
         snapshot_id=snapshot.snapshot_id,
         derivation=derivation,
+        candidate_set_id=candidate_set.candidate_set_id,
         clusters=clusters.list_clusters(snapshot.snapshot_id),
         memberships=clusters.list_memberships(snapshot.snapshot_id),
         decisions=clusters.list_decisions(snapshot.snapshot_id),
@@ -192,3 +196,55 @@ def test_blueprint_repository_replays_and_rejects_conflicting_identity(tmp_path:
 def test_blueprint_migration_head_is_available(tmp_path: Path) -> None:
     database_url = f"sqlite:///{tmp_path / 'blueprint-migration.sqlite3'}"
     apply(database_url)
+
+
+def test_review_migration_backfills_existing_blueprint_source_bindings(
+    tmp_path: Path,
+) -> None:
+    engine, snapshot, candidate_set, derivation, _records, _context = _fixture(tmp_path)
+    clusters = RelationalCorpusQuestionClusterRepository(engine)
+    clusters.store_candidate_set(snapshot, candidate_set)
+    clusters.record_decision(_decision(candidate_set.candidates[0].candidate_id, candidate_set))
+    blueprint = derive_corpus_blueprint(
+        snapshot_id=snapshot.snapshot_id,
+        derivation=derivation,
+        candidate_set_id=candidate_set.candidate_set_id,
+        clusters=clusters.list_clusters(snapshot.snapshot_id),
+        memberships=clusters.list_memberships(snapshot.snapshot_id),
+        decisions=clusters.list_decisions(snapshot.snapshot_id),
+        scope=ProjectionScope(kind=ContentScopeKind.PUBLIC),
+        clustering_version=candidate_set.clustering_version,
+    )
+    RelationalCorpusBlueprintRepository(engine).store_blueprint(snapshot, blueprint)
+    database_url = str(engine.url)
+    engine.dispose()
+
+    command.downgrade(_config(database_url), "20260824_0012")
+    with create_engine(database_url).begin() as connection:
+        payload = json.loads(
+            connection.execute(
+                text(
+                    "SELECT payload_json FROM corpus_blueprints WHERE blueprint_id = :blueprint_id"
+                ),
+                {"blueprint_id": blueprint.blueprint_id},
+            ).scalar_one()
+        )
+        payload.pop("derivation_id")
+        payload.pop("candidate_set_id")
+        connection.execute(
+            text(
+                "UPDATE corpus_blueprints SET payload_json = :payload_json "
+                "WHERE blueprint_id = :blueprint_id"
+            ),
+            {
+                "blueprint_id": blueprint.blueprint_id,
+                "payload_json": json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            },
+        )
+
+    command.upgrade(_config(database_url), "head")
+    restored = RelationalCorpusBlueprintRepository(database_url).get_blueprint(
+        blueprint.blueprint_id
+    )
+    assert restored.derivation_id == derivation.derivation_id
+    assert restored.candidate_set_id == candidate_set.candidate_set_id

@@ -106,13 +106,15 @@ def _load_derivation(path: Path, snapshot: CorpusSnapshot) -> QuestionOccurrence
         )
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"invalid Question Occurrence artifact: {path}") from exc
-    expected_id = (
-        "question-derivation-"
-        + sha256(
-            f"{derivation.snapshot_id}\0{derivation.discovery_run_id}\0"
-            f"{derivation.derivation_version}".encode()
-        ).hexdigest()[:40]
-    )
+    expected_id = QuestionOccurrenceDerivation.create(
+        snapshot_id=derivation.snapshot_id,
+        discovery_run_id=derivation.discovery_run_id,
+        derivation_version=derivation.derivation_version,
+        accepted_exam_occurrence_count=derivation.accepted_exam_occurrence_count,
+        blocked_candidate_count=derivation.blocked_candidate_count,
+        occurrences=derivation.occurrences,
+        findings=derivation.findings,
+    ).derivation_id
     if derivation.snapshot_id != snapshot.snapshot_id or derivation.derivation_id != expected_id:
         raise RuntimeError("Question Occurrence artifact does not bind its frozen snapshot")
     return derivation

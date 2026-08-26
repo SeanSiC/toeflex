@@ -16,8 +16,14 @@ from typing import cast
 from toeflex_cloud.corpus_intelligence import (
     CorpusSnapshot,
     ProjectionAccessMode,
+    QuestionCluster,
     QuestionClusterCandidateSet,
+    QuestionClusterMembership,
+    QuestionClusterReviewDecision,
     QuestionOccurrenceDerivation,
+    ReviewDecisionValue,
+    SQLAlchemyCorpusQuestionClusterRepository,
+    SQLAlchemyCorpusSnapshotRepository,
     VectorProjectionAccessContext,
     VectorProjectionRecord,
     generate_question_cluster_candidates,
@@ -198,14 +204,19 @@ def _metrics(
     candidate_set: QuestionClusterCandidateSet,
     *,
     blocker_count: int,
+    decisions: tuple[QuestionClusterReviewDecision, ...] = (),
     accepted_cluster_count: int = 0,
     accepted_membership_count: int = 0,
 ) -> dict[str, int]:
+    resolved_count = sum(
+        decision.decision in {ReviewDecisionValue.ACCEPT, ReviewDecisionValue.REJECT}
+        for decision in decisions
+    )
     return {
         "candidate_count": candidate_set.candidate_count,
         "visible_occurrence_count": len(candidate_set.visible_occurrence_ids),
         "upstream_blocker_count": candidate_set.upstream_blocker_count,
-        "unresolved_candidate_count": candidate_set.candidate_count,
+        "unresolved_candidate_count": max(0, candidate_set.candidate_count - resolved_count),
         "accepted_cluster_count": accepted_cluster_count,
         "accepted_membership_count": accepted_membership_count,
         "blocker_count": blocker_count,
@@ -217,11 +228,20 @@ def _payloads(
     derivation: QuestionOccurrenceDerivation,
     candidate_set: QuestionClusterCandidateSet,
     *,
+    clusters: tuple[QuestionCluster, ...] = (),
+    memberships: tuple[QuestionClusterMembership, ...] = (),
+    decisions: tuple[QuestionClusterReviewDecision, ...] = (),
     projection_blocker_count: int,
     duration_seconds: float,
 ) -> dict[str, bytes]:
     blocker_count = max(candidate_set.upstream_blocker_count, projection_blocker_count)
-    metrics = _metrics(candidate_set, blocker_count=blocker_count)
+    metrics = _metrics(
+        candidate_set,
+        blocker_count=blocker_count,
+        decisions=decisions,
+        accepted_cluster_count=len(clusters),
+        accepted_membership_count=len(memberships),
+    )
     candidate_manifest = {
         "artifact_schema_version": "slice3.question-cluster-candidates.v1",
         "candidate_set": candidate_set.model_dump(mode="json"),
@@ -230,9 +250,9 @@ def _payloads(
     }
     cluster_manifest = {
         "artifact_schema_version": "slice3.question-clusters.v1",
-        "accepted_decisions": [],
-        "clusters": [],
-        "memberships": [],
+        "accepted_decisions": [decision.model_dump(mode="json") for decision in decisions],
+        "clusters": [cluster.model_dump(mode="json") for cluster in clusters],
+        "memberships": [membership.model_dump(mode="json") for membership in memberships],
         "auto_accept": False,
         "published": False,
         "snapshot_id": snapshot.snapshot_id,
@@ -265,14 +285,20 @@ def _payloads(
         "auto_accept": False,
         "candidate_set_id": candidate_set.candidate_set_id,
         "clustering_version": candidate_set.clustering_version,
-        "complete": blocker_count == 0 and candidate_set.candidate_count == 0,
+        "complete": blocker_count == 0 and metrics["unresolved_candidate_count"] == 0,
         "derivation_id": derivation.derivation_id,
         "duration_seconds": round(duration_seconds, 6),
         "metrics": metrics,
         "published": False,
-        "review_required": True,
+        "review_required": bool(blocker_count or metrics["unresolved_candidate_count"]),
         "snapshot_id": snapshot.snapshot_id,
-        "status": "blocked" if blocker_count else "review_required",
+        "status": (
+            "blocked"
+            if blocker_count
+            else "review_required"
+            if metrics["unresolved_candidate_count"]
+            else "complete"
+        ),
     }
     return {
         "candidate_manifest.json": _json_bytes(candidate_manifest),
@@ -402,6 +428,7 @@ def run(
     occurrences_path: Path,
     projection_path: Path,
     output: Path,
+    database_url: str | None = None,
 ) -> dict[str, object]:
     """Read frozen upstream artifacts and publish an unpublished review bundle."""
 
@@ -427,10 +454,42 @@ def run(
         snapshot_id=snapshot.snapshot_id,
         upstream_blocker_count=max(derivation.blocked_count, projection_blocker_count),
     )
+    clusters: tuple[QuestionCluster, ...] = ()
+    memberships: tuple[QuestionClusterMembership, ...] = ()
+    decisions: tuple[QuestionClusterReviewDecision, ...] = ()
+    if database_url is not None:
+        SQLAlchemyCorpusSnapshotRepository(database_url).store_snapshot(snapshot)
+        repository = SQLAlchemyCorpusQuestionClusterRepository(database_url)
+        repository.store_candidate_set(snapshot, candidate_set)
+        current_candidate_ids = {item.candidate_id for item in candidate_set.candidates}
+        decisions = tuple(
+            item
+            for item in repository.list_decisions(snapshot.snapshot_id)
+            if item.clustering_version == candidate_set.clustering_version
+            and item.candidate_id in current_candidate_ids
+        )
+        clusters = tuple(
+            item
+            for item in repository.list_clusters(snapshot.snapshot_id)
+            if item.clustering_version == candidate_set.clustering_version
+            and item.origin_candidate_id in current_candidate_ids
+        )
+        current_cluster_ids = {item.cluster_id for item in clusters}
+        memberships = tuple(
+            item
+            for item in repository.list_memberships(
+                snapshot.snapshot_id,
+                candidate_set.clustering_version,
+            )
+            if item.cluster_id in current_cluster_ids
+        )
     payloads = _payloads(
         snapshot,
         derivation,
         candidate_set,
+        clusters=clusters,
+        memberships=memberships,
+        decisions=decisions,
         projection_blocker_count=projection_blocker_count,
         duration_seconds=time.monotonic() - started,
     )
@@ -448,6 +507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--occurrences", type=Path, default=DEFAULT_OCCURRENCES)
     parser.add_argument("--projection", type=Path, default=DEFAULT_PROJECTION)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--database-url", help="optional pre-migrated review database URL")
     args = parser.parse_args(argv)
     print(
         json.dumps(
@@ -456,6 +516,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 occurrences_path=args.occurrences,
                 projection_path=args.projection,
                 output=args.output,
+                database_url=args.database_url,
             ),
             ensure_ascii=False,
             sort_keys=True,

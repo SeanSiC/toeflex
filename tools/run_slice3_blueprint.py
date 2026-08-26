@@ -22,12 +22,16 @@ from toeflex_cloud.corpus_intelligence import (
     CoverageReport,
     DiscoveryRun,
     DiscoverySection,
+    DiscoverySectionReviewDecision,
     ProjectionScope,
     QuestionCluster,
     QuestionClusterCandidateSet,
     QuestionClusterMembership,
     QuestionClusterReviewDecision,
     QuestionOccurrenceDerivation,
+    SQLAlchemyCorpusBlueprintRepository,
+    SQLAlchemyCorpusReviewRepository,
+    SQLAlchemyCorpusSnapshotRepository,
     derive_corpus_blueprint,
 )
 
@@ -271,8 +275,16 @@ def _read_clustering_bundle(
     return candidate_set, clusters, memberships, decisions
 
 
-def _unassigned_count(discovery: DiscoveryRun) -> int:
-    return sum(result.assigned_section is None for result in discovery.results)
+def _unassigned_count(
+    discovery: DiscoveryRun,
+    decisions: tuple[DiscoverySectionReviewDecision, ...] = (),
+) -> int:
+    reviewed = {item.relative_path: item for item in decisions}
+    return sum(
+        result.assigned_section is None
+        and (result.relative_path not in reviewed or reviewed[result.relative_path].is_ambiguous)
+        for result in discovery.results
+    )
 
 
 def _payloads(
@@ -472,6 +484,7 @@ def run(
     occurrences_path: Path,
     clustering_path: Path,
     output: Path,
+    database_url: str | None = None,
 ) -> dict[str, object]:
     """Read frozen upstream artifacts and publish one review-only Blueprint bundle."""
 
@@ -485,9 +498,16 @@ def run(
         snapshot,
         derivation,
     )
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...] = ()
+    if database_url is not None:
+        section_decisions = SQLAlchemyCorpusReviewRepository(database_url).list_section_decisions(
+            snapshot.snapshot_id,
+            discovery.run_id,
+        )
     blueprint = derive_corpus_blueprint(
         snapshot_id=snapshot.snapshot_id,
         derivation=derivation,
+        candidate_set_id=candidate_set.candidate_set_id,
         clusters=clusters,
         memberships=memberships,
         decisions=decisions,
@@ -497,9 +517,12 @@ def run(
         scope=ProjectionScope(kind=ContentScopeKind.PUBLIC),
         clustering_version=candidate_set.clustering_version,
         policy_version=BLUEPRINT_POLICY_VERSION,
-        unassigned_occurrence_count=_unassigned_count(discovery),
+        unassigned_occurrence_count=_unassigned_count(discovery, section_decisions),
         upstream_blocker_count=max(candidate_set.upstream_blocker_count, derivation.blocked_count),
     )
+    if database_url is not None:
+        SQLAlchemyCorpusSnapshotRepository(database_url).store_snapshot(snapshot)
+        SQLAlchemyCorpusBlueprintRepository(database_url).store_blueprint(snapshot, blueprint)
     payloads = _payloads(
         blueprint,
         candidate_set=candidate_set,
@@ -516,6 +539,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--occurrences", type=Path, default=DEFAULT_OCCURRENCES)
     parser.add_argument("--clustering", type=Path, default=DEFAULT_CLUSTERING)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--database-url", help="optional pre-migrated review database URL")
     args = parser.parse_args(argv)
     print(
         json.dumps(
@@ -525,6 +549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 occurrences_path=args.occurrences,
                 clustering_path=args.clustering,
                 output=args.output,
+                database_url=args.database_url,
             ),
             ensure_ascii=False,
             sort_keys=True,

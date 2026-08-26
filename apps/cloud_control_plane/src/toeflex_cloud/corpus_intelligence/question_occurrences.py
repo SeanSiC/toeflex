@@ -22,6 +22,7 @@ from .domain import (
     DiscoveryBoundaryKind,
     DiscoveryEvidence,
     DiscoveryRun,
+    DiscoverySectionReviewDecision,
     ExamOccurrence,
     FeatureAvailability,
     FindingSeverity,
@@ -183,6 +184,8 @@ def _build_occurrence(
     item_boundary: DiscoveryBoundary,
     stimulus_boundary: DiscoveryBoundary | None,
     derivation_version: str,
+    section_review_decision_id: str | None = None,
+    occurrence_review_decision_id: str | None = None,
 ) -> QuestionOccurrence:
     if result.assigned_section is None:
         raise QuestionOccurrenceDerivationConflict(
@@ -270,6 +273,8 @@ def _build_occurrence(
         source_location=location,
         features=features,
         derivation_version=derivation_version,
+        section_review_decision_id=section_review_decision_id,
+        occurrence_review_decision_id=occurrence_review_decision_id,
     )
 
 
@@ -303,6 +308,7 @@ def derive_question_occurrences(
     accepted_exam_occurrences: Iterable[ExamOccurrence] = (),
     accepted_raw_duplicate_groups: Iterable[RawDuplicateGroup] = (),
     review_decisions: Iterable[OccurrenceReviewDecision] = (),
+    section_review_decisions: Iterable[DiscoverySectionReviewDecision] = (),
     candidate_set: OccurrenceCandidateSet | None = None,
     derivation_version: str = QUESTION_OCCURRENCE_DERIVATION_VERSION,
 ) -> QuestionOccurrenceSet:
@@ -354,7 +360,36 @@ def derive_question_occurrences(
             "review decisions contain duplicate candidate identities"
         )
 
+    section_decisions = tuple(section_review_decisions)
+    if any(
+        decision.snapshot_id != snapshot.snapshot_id
+        or decision.discovery_run_id != discovery_run.run_id
+        for decision in section_decisions
+    ):
+        raise QuestionOccurrenceDerivationConflict(
+            "section review decisions do not bind the discovery run"
+        )
+    section_decisions_by_path = {decision.relative_path: decision for decision in section_decisions}
+    if len(section_decisions_by_path) != len(section_decisions):
+        raise QuestionOccurrenceDerivationConflict(
+            "section review decisions contain duplicate source paths"
+        )
+
     results = {result.relative_path: result for result in discovery_run.results}
+    if any(path not in results for path in section_decisions_by_path):
+        raise QuestionOccurrenceDerivationConflict(
+            "section review decision references an asset outside discovery output"
+        )
+    for path, reviewed_section_decision in section_decisions_by_path.items():
+        reviewed_result = results[path]
+        if any(
+            evidence.source_package_id != reviewed_result.source_package_id
+            or evidence.source_sha256 != reviewed_result.source_sha256
+            for evidence in reviewed_section_decision.evidence
+        ):
+            raise QuestionOccurrenceDerivationConflict(
+                "section review evidence does not match frozen discovery identity"
+            )
     occurrences: list[QuestionOccurrence] = []
     findings: list[QuestionOccurrenceFinding] = []
     accepted_candidate_ids = {occurrence.candidate_id for occurrence in accepted}
@@ -414,28 +449,34 @@ def derive_question_occurrences(
             )
         for candidate in candidate_set.exam_occurrence_candidates:
             if candidate.candidate_id in accepted_candidate_ids:
-                decision = decisions_by_candidate.get(candidate.candidate_id)
-                if decision is not None and (
-                    decision.subject_type is not CandidateSubjectType.EXAM_OCCURRENCE
-                    or decision.decision is not ReviewDecisionValue.ACCEPT
+                candidate_decision = decisions_by_candidate.get(candidate.candidate_id)
+                if candidate_decision is not None and (
+                    candidate_decision.subject_type is not CandidateSubjectType.EXAM_OCCURRENCE
+                    or candidate_decision.decision is not ReviewDecisionValue.ACCEPT
                 ):
                     raise QuestionOccurrenceDerivationConflict(
                         "accepted Exam Occurrence conflicts with its review decision"
                     )
                 continue
-            decision = decisions_by_candidate.get(candidate.candidate_id)
+            candidate_decision = decisions_by_candidate.get(candidate.candidate_id)
             if (
-                decision is not None
-                and decision.subject_type is not CandidateSubjectType.EXAM_OCCURRENCE
+                candidate_decision is not None
+                and candidate_decision.subject_type is not CandidateSubjectType.EXAM_OCCURRENCE
             ):
                 raise QuestionOccurrenceDerivationConflict(
                     "Exam Occurrence candidate has the wrong review subject type"
                 )
-            if decision is not None and decision.decision is ReviewDecisionValue.ACCEPT:
+            if (
+                candidate_decision is not None
+                and candidate_decision.decision is ReviewDecisionValue.ACCEPT
+            ):
                 raise QuestionOccurrenceDerivationConflict(
                     "accepted Exam Occurrence decision has no materialized occurrence"
                 )
-            if decision is not None and decision.decision is ReviewDecisionValue.REJECT:
+            if (
+                candidate_decision is not None
+                and candidate_decision.decision is ReviewDecisionValue.REJECT
+            ):
                 continue
             blocked_candidates += 1
             findings.append(
@@ -444,12 +485,12 @@ def derive_question_occurrences(
                     discovery_run,
                     code=(
                         QuestionOccurrenceFindingCode.AMBIGUOUS_EXAM_OCCURRENCE_CANDIDATE
-                        if decision is not None
+                        if candidate_decision is not None
                         else QuestionOccurrenceFindingCode.UNREVIEWED_EXAM_OCCURRENCE_CANDIDATE
                     ),
                     message=(
                         "Exam Occurrence candidate remains ambiguous after human review"
-                        if decision is not None
+                        if candidate_decision is not None
                         else "Exam Occurrence candidate has no explicit human decision"
                     ),
                     exam_occurrence_candidate_id=candidate.candidate_id,
@@ -458,28 +499,34 @@ def derive_question_occurrences(
             )
         for raw_candidate in candidate_set.raw_duplicate_candidates:
             if raw_candidate.candidate_id in accepted_duplicate_candidate_ids:
-                decision = decisions_by_candidate.get(raw_candidate.candidate_id)
-                if decision is not None and (
-                    decision.subject_type is not CandidateSubjectType.RAW_DUPLICATE
-                    or decision.decision is not ReviewDecisionValue.ACCEPT
+                candidate_decision = decisions_by_candidate.get(raw_candidate.candidate_id)
+                if candidate_decision is not None and (
+                    candidate_decision.subject_type is not CandidateSubjectType.RAW_DUPLICATE
+                    or candidate_decision.decision is not ReviewDecisionValue.ACCEPT
                 ):
                     raise QuestionOccurrenceDerivationConflict(
                         "accepted Raw Duplicate Group conflicts with its review decision"
                     )
                 continue
-            decision = decisions_by_candidate.get(raw_candidate.candidate_id)
+            candidate_decision = decisions_by_candidate.get(raw_candidate.candidate_id)
             if (
-                decision is not None
-                and decision.subject_type is not CandidateSubjectType.RAW_DUPLICATE
+                candidate_decision is not None
+                and candidate_decision.subject_type is not CandidateSubjectType.RAW_DUPLICATE
             ):
                 raise QuestionOccurrenceDerivationConflict(
                     "Raw Duplicate candidate has the wrong review subject type"
                 )
-            if decision is not None and decision.decision is ReviewDecisionValue.ACCEPT:
+            if (
+                candidate_decision is not None
+                and candidate_decision.decision is ReviewDecisionValue.ACCEPT
+            ):
                 raise QuestionOccurrenceDerivationConflict(
                     "accepted Raw Duplicate decision has no materialized group"
                 )
-            if decision is not None and decision.decision is ReviewDecisionValue.REJECT:
+            if (
+                candidate_decision is not None
+                and candidate_decision.decision is ReviewDecisionValue.REJECT
+            ):
                 continue
             blocked_candidates += 1
             unresolved_paths = {
@@ -492,12 +539,12 @@ def derive_question_occurrences(
                     discovery_run,
                     code=(
                         QuestionOccurrenceFindingCode.AMBIGUOUS_RAW_DUPLICATE_CANDIDATE
-                        if decision is not None
+                        if candidate_decision is not None
                         else QuestionOccurrenceFindingCode.UNREVIEWED_RAW_DUPLICATE_CANDIDATE
                     ),
                     message=(
                         "Raw Duplicate candidate remains ambiguous after human review"
-                        if decision is not None
+                        if candidate_decision is not None
                         else "Raw Duplicate candidate has no explicit human decision"
                     ),
                     raw_duplicate_candidate_id=raw_candidate.candidate_id,
@@ -597,7 +644,32 @@ def derive_question_occurrences(
                     )
                 )
                 continue
-            if result.assignment_status is DiscoveryAssignmentStatus.UNASSIGNED:
+            section_decision = section_decisions_by_path.get(source.relative_path)
+            if section_decision is not None and section_decision.is_ambiguous:
+                findings.append(
+                    _finding(
+                        snapshot,
+                        discovery_run,
+                        code=QuestionOccurrenceFindingCode.UNASSIGNED_SECTION,
+                        message="section remains ambiguous after explicit human review",
+                        exam_occurrence_id=exam_occurrence.occurrence_id,
+                        relative_path=source.relative_path,
+                        source_evidence=(source,),
+                        discovery_evidence=result.evidence,
+                    )
+                )
+                continue
+            effective_result = (
+                result.model_copy(
+                    update={
+                        "assigned_section": section_decision.assigned_section,
+                        "assignment_status": DiscoveryAssignmentStatus.PROPOSED,
+                    }
+                )
+                if section_decision is not None
+                else result
+            )
+            if effective_result.assignment_status is DiscoveryAssignmentStatus.UNASSIGNED:
                 findings.append(
                     _finding(
                         snapshot,
@@ -613,7 +685,7 @@ def derive_question_occurrences(
                     )
                 )
                 continue
-            if result.assignment_status is DiscoveryAssignmentStatus.CONFLICTING:
+            if effective_result.assignment_status is DiscoveryAssignmentStatus.CONFLICTING:
                 findings.append(
                     _finding(
                         snapshot,
@@ -629,7 +701,7 @@ def derive_question_occurrences(
                     )
                 )
                 continue
-            if result.assigned_section is None:
+            if effective_result.assigned_section is None:
                 findings.append(
                     _finding(
                         snapshot,
@@ -647,7 +719,7 @@ def derive_question_occurrences(
                 continue
             item_boundaries = tuple(
                 boundary
-                for boundary in result.boundaries
+                for boundary in effective_result.boundaries
                 if boundary.kind is DiscoveryBoundaryKind.ITEM
             )
             if not item_boundaries:
@@ -666,13 +738,13 @@ def derive_question_occurrences(
                 continue
             stimuli = tuple(
                 boundary
-                for boundary in result.boundaries
+                for boundary in effective_result.boundaries
                 if boundary.kind is DiscoveryBoundaryKind.STIMULUS
             )
             for item_boundary in item_boundaries:
                 if (
-                    item_boundary.start_offset >= result.coarse_text_char_count
-                    or item_boundary.end_offset > result.coarse_text_char_count
+                    item_boundary.start_offset >= effective_result.coarse_text_char_count
+                    or item_boundary.end_offset > effective_result.coarse_text_char_count
                 ):
                     findings.append(
                         _finding(
@@ -715,10 +787,12 @@ def derive_question_occurrences(
                         snapshot,
                         discovery_run,
                         exam_occurrence,
-                        result,
+                        effective_result,
                         item_boundary,
                         stimulus,
                         derivation_version,
+                        (section_decision.decision_id if section_decision is not None else None),
+                        exam_occurrence.decision_id,
                     )
                 )
 

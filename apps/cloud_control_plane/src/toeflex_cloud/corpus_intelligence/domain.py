@@ -662,6 +662,16 @@ class DiscoverySection(StrEnum):
     WRITING = "writing"
 
 
+class DiscoverySectionReviewOutcome(StrEnum):
+    """The explicit outcome recorded when a reviewer resolves a section."""
+
+    READING = DiscoverySection.READING.value
+    LISTENING = DiscoverySection.LISTENING.value
+    SPEAKING = DiscoverySection.SPEAKING.value
+    WRITING = DiscoverySection.WRITING.value
+    AMBIGUOUS = "ambiguous"
+
+
 class DiscoveryAssignmentStatus(StrEnum):
     """Whether a section is a proposal, unresolved, or conflicting."""
 
@@ -741,6 +751,146 @@ def _validate_discovery_relative_path(value: str) -> str:
     if value.startswith(("/", "\\")) or ".." in normalized.split("/"):
         raise ValueError("discovery paths must be source-relative")
     return value
+
+
+class DiscoverySectionReviewDecision(ContractModel):
+    """Append-only human resolution of one coarse discovery section.
+
+    The decision intentionally lives beside, rather than inside, ``DiscoveryRun``.
+    A run is a frozen machine-output record; this record is the auditable overlay
+    consumed by downstream replay.  ``ambiguous`` is explicit so an absent
+    section cannot be mistaken for a reviewer decision.
+    """
+
+    decision_id: Identifier
+    snapshot_id: Sha256
+    discovery_run_id: Identifier
+    relative_path: RelativePath
+    assigned_section: DiscoverySection | None = None
+    ambiguous: bool = False
+    reviewer_user_id: Identifier
+    trace_id: Identifier
+    idempotency_key: Identifier
+    occurred_at: datetime
+    evidence: tuple[DiscoveryEvidence, ...]
+    reason: ReviewText
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_decision_alias(cls, value: object) -> object:
+        """Accept the compact importer spelling ``decision=section|ambiguous``."""
+
+        if not isinstance(value, dict) or "decision" not in value:
+            # ``model_validate_json`` applies a before-validator to the parsed
+            # Python mapping.  Keep its strict tuple/datetime inputs intact by
+            # normalizing those values only when this compatibility path is
+            # actually used.
+            if isinstance(value, dict):
+                normalized = dict(value)
+                if isinstance(normalized.get("occurred_at"), str):
+                    normalized["occurred_at"] = datetime.fromisoformat(
+                        normalized["occurred_at"].replace("Z", "+00:00")
+                    )
+                if isinstance(normalized.get("evidence"), list):
+                    normalized["evidence"] = tuple(normalized["evidence"])
+                if isinstance(normalized.get("assigned_section"), str):
+                    normalized["assigned_section"] = DiscoverySection(
+                        normalized["assigned_section"]
+                    )
+                return normalized
+            return value
+        normalized = dict(value)
+        outcome = normalized.pop("decision")
+        if "assigned_section" not in normalized and "ambiguous" not in normalized:
+            if outcome == DiscoverySectionReviewOutcome.AMBIGUOUS.value:
+                normalized["assigned_section"] = None
+                normalized["ambiguous"] = True
+            else:
+                normalized["assigned_section"] = (
+                    DiscoverySection(outcome) if isinstance(outcome, str) else outcome
+                )
+                normalized["ambiguous"] = False
+        if isinstance(normalized.get("occurred_at"), str):
+            normalized["occurred_at"] = datetime.fromisoformat(
+                normalized["occurred_at"].replace("Z", "+00:00")
+            )
+        if isinstance(normalized.get("evidence"), list):
+            normalized["evidence"] = tuple(normalized["evidence"])
+        if isinstance(normalized.get("assigned_section"), str):
+            normalized["assigned_section"] = DiscoverySection(normalized["assigned_section"])
+        return normalized
+
+    @field_validator("relative_path")
+    @classmethod
+    def validate_relative_path(cls, value: str) -> str:
+        return _validate_discovery_relative_path(value)
+
+    @field_validator("occurred_at")
+    @classmethod
+    def validate_occurred_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("section review decisions require an explicit UTC timestamp")
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> DiscoverySectionReviewDecision:
+        if self.ambiguous is not (self.assigned_section is None):
+            raise ValueError("section review decisions require one section or explicit ambiguity")
+        if not self.evidence:
+            raise ValueError("section review decisions require explicit review evidence")
+        if any(
+            evidence.snapshot_id != self.snapshot_id or evidence.relative_path != self.relative_path
+            for evidence in self.evidence
+        ):
+            raise ValueError("section review evidence must bind the exact source asset")
+        return self
+
+    @property
+    def decision(self) -> DiscoverySectionReviewOutcome:
+        """Compact wire-format outcome used by review-draft importers."""
+
+        if self.ambiguous:
+            return DiscoverySectionReviewOutcome.AMBIGUOUS
+        # The invariant above guarantees the section is present.
+        assert self.assigned_section is not None
+        return DiscoverySectionReviewOutcome(self.assigned_section.value)
+
+    @property
+    def is_ambiguous(self) -> bool:
+        return self.ambiguous
+
+
+class CorpusReviewImport(ContractModel):
+    """Immutable identity of one imported review draft, without raw draft data."""
+
+    import_id: Identifier
+    snapshot_id: Sha256
+    idempotency_key: Identifier
+    payload_digest: Sha256
+    reviewer_user_id: Identifier
+    occurred_at: datetime
+    decision_ids: tuple[Identifier, ...]
+
+    @field_validator("occurred_at")
+    @classmethod
+    def validate_occurred_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("review imports require an explicit UTC timestamp")
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_import(self) -> CorpusReviewImport:
+        if not self.decision_ids:
+            raise ValueError("review imports require at least one decision")
+        if len(set(self.decision_ids)) != len(self.decision_ids):
+            raise ValueError("review import decision identities must be unique and ordered")
+        return self
+
+    @property
+    def ordered_decision_ids(self) -> tuple[str, ...]:
+        """Explicitly named alias for downstream replay code."""
+
+        return self.decision_ids
 
 
 class DiscoveryBoundary(ContractModel):
@@ -1124,6 +1274,12 @@ class QuestionOccurrence(ContractModel):
     source_location: QuestionSourceLocation
     features: tuple[QuestionFeatureComponent, ...]
     derivation_version: VersionText
+    # Nullable for pre-review derivations; when present it is the immutable
+    # section-review audit row used to reconstruct the applied assignment.
+    section_review_decision_id: Identifier | None = None
+    # Accepted Exam Occurrence decisions are kept as an explicit audit link
+    # when a downstream derivation has that context available.
+    occurrence_review_decision_id: Identifier | None = None
     status: QuestionOccurrenceStatus = QuestionOccurrenceStatus.REVIEW_REQUIRED
 
     @model_validator(mode="after")
@@ -1255,10 +1411,46 @@ class QuestionOccurrenceDerivation(ContractModel):
         occurrences: tuple[QuestionOccurrence, ...],
         findings: tuple[QuestionOccurrenceFinding, ...] = (),
     ) -> QuestionOccurrenceDerivation:
+        # Derivation identity includes immutable review links and blocker
+        # identities, not just the source run.  This allows a post-review
+        # replay to coexist with its pre-review derivation in the same store.
+        review_identity = {
+            "occurrences": [
+                {
+                    "occurrence_id": occurrence.occurrence_id,
+                    "exam_occurrence_id": occurrence.exam_occurrence_id,
+                    "occurrence_review_decision_id": occurrence.occurrence_review_decision_id,
+                    "section_review_decision_id": occurrence.section_review_decision_id,
+                    "section": occurrence.section.value,
+                }
+                for occurrence in sorted(occurrences, key=lambda value: value.occurrence_id)
+            ],
+            "findings": [
+                {
+                    "finding_id": finding.finding_id,
+                    "code": finding.code.value,
+                    "exam_occurrence_id": finding.exam_occurrence_id,
+                    "exam_occurrence_candidate_id": finding.exam_occurrence_candidate_id,
+                    "raw_duplicate_candidate_id": finding.raw_duplicate_candidate_id,
+                    "relative_path": finding.relative_path,
+                }
+                for finding in sorted(findings, key=lambda value: value.finding_id)
+            ],
+            "accepted_exam_occurrence_count": accepted_exam_occurrence_count,
+            "blocked_candidate_count": blocked_candidate_count,
+        }
         derivation_id = (
             "question-derivation-"
             + sha256(
-                f"{snapshot_id}\0{discovery_run_id}\0{derivation_version}".encode()
+                (
+                    f"{snapshot_id}\0{discovery_run_id}\0{derivation_version}\0"
+                    + json.dumps(
+                        review_identity,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                ).encode()
             ).hexdigest()[:40]
         )
         bound_occurrences = tuple(occurrences)
@@ -1855,6 +2047,73 @@ class QuestionClusterMembership(ContractModel):
         return self
 
 
+class CorpusReviewBatchResult(ContractModel):
+    """Facts returned after one mixed review-decision transaction."""
+
+    snapshot_id: Sha256
+    recorded_count: int = Field(ge=0, strict=True)
+    replayed_count: int = Field(ge=0, strict=True)
+    decision_ids: tuple[Identifier, ...]
+    occurrence_decisions: tuple[OccurrenceReviewDecision, ...] = ()
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...] = ()
+    cluster_decisions: tuple[QuestionClusterReviewDecision, ...] = ()
+    accepted_occurrences: tuple[ExamOccurrence, ...] = ()
+    accepted_duplicate_groups: tuple[RawDuplicateGroup, ...] = ()
+    accepted_clusters: tuple[QuestionCluster, ...] = ()
+    accepted_memberships: tuple[QuestionClusterMembership, ...] = ()
+    review_import: CorpusReviewImport | None = None
+
+    @model_validator(mode="after")
+    def validate_result(self) -> CorpusReviewBatchResult:
+        all_decisions: tuple[
+            OccurrenceReviewDecision
+            | DiscoverySectionReviewDecision
+            | QuestionClusterReviewDecision,
+            ...,
+        ] = (
+            *self.occurrence_decisions,
+            *self.section_decisions,
+            *self.cluster_decisions,
+        )
+        expected_ids = tuple(decision.decision_id for decision in all_decisions)
+        if self.review_import is None and self.decision_ids != expected_ids:
+            raise ValueError("review batch decision identities must preserve input order")
+        if self.review_import is not None and set(self.decision_ids) != set(expected_ids):
+            raise ValueError("review batch decision identities must cover every decision")
+        if len(set(self.decision_ids)) != len(self.decision_ids):
+            raise ValueError("review batch decision identities must be unique")
+        if self.recorded_count + self.replayed_count != len(self.decision_ids):
+            raise ValueError("review batch counts must cover every decision")
+        if self.review_import is not None:
+            if self.review_import.snapshot_id != self.snapshot_id:
+                raise ValueError("review import must bind the batch snapshot")
+            if self.review_import.decision_ids != self.decision_ids:
+                raise ValueError("review import must preserve the batch decision order")
+        if any(item.snapshot_id != self.snapshot_id for item in self.accepted_occurrences):
+            raise ValueError("accepted occurrence facts must bind the batch snapshot")
+        if any(item.snapshot_id != self.snapshot_id for item in self.accepted_duplicate_groups):
+            raise ValueError("accepted duplicate facts must bind the batch snapshot")
+        if any(item.snapshot_id != self.snapshot_id for item in self.accepted_clusters):
+            raise ValueError("accepted cluster facts must bind the batch snapshot")
+        return self
+
+    @property
+    def occurrences(self) -> tuple[ExamOccurrence, ...]:
+        return self.accepted_occurrences
+
+    @property
+    def raw_duplicate_groups(self) -> tuple[RawDuplicateGroup, ...]:
+        return self.accepted_duplicate_groups
+
+    @property
+    def clusters(self) -> tuple[QuestionCluster, ...]:
+        return self.accepted_clusters
+
+    @property
+    def memberships(self) -> tuple[QuestionClusterMembership, ...]:
+        return self.accepted_memberships
+
+
 class BlueprintBlockerCode(StrEnum):
     """Stable reasons that keep a derived Blueprint review-blocked."""
 
@@ -1995,6 +2254,8 @@ class CorpusDerivedBlueprint(ContractModel):
     schema_version: VersionText
     snapshot_id: Sha256
     discovery_run_id: Identifier
+    derivation_id: Identifier
+    candidate_set_id: Identifier
     derivation_version: VersionText
     canonical_version: VersionText
     clustering_version: VersionText
@@ -2086,6 +2347,10 @@ __all__ = [
     "DiscoveryRun",
     "DiscoveryRunStatus",
     "DiscoverySection",
+    "DiscoverySectionReviewOutcome",
+    "DiscoverySectionReviewDecision",
+    "CorpusReviewImport",
+    "CorpusReviewBatchResult",
     "QUESTION_OCCURRENCE_DERIVATION_VERSION",
     "FeatureAvailability",
     "QuestionFeatureKind",

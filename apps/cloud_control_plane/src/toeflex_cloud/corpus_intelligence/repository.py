@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -19,6 +21,8 @@ from .clustering import (
 from .domain import (
     CandidateSubjectType,
     CorpusDerivedBlueprint,
+    CorpusReviewBatchResult,
+    CorpusReviewImport,
     CorpusSnapshot,
     CoverageReport,
     DiscoveryAssetResult,
@@ -26,6 +30,7 @@ from .domain import (
     DiscoveryBoundaryKind,
     DiscoveryFinding,
     DiscoveryRun,
+    DiscoverySectionReviewDecision,
     ExamOccurrence,
     ExamOccurrenceCandidate,
     InventoryAsset,
@@ -50,6 +55,7 @@ from .domain import (
 )
 from .occurrences import (
     OCCURRENCE_DERIVATION_VERSION,
+    OccurrenceReviewConflict,
     build_exam_occurrence,
     build_raw_duplicate_group,
     validate_exam_occurrence_decision,
@@ -68,6 +74,14 @@ class CorpusRepositoryConflict(ValueError):
 
 class CorpusSnapshotNotFound(LookupError):
     """No snapshot exists for the exact requested identity."""
+
+
+class DiscoverySectionReviewDecisionNotFound(LookupError):
+    """No persisted section-review decision exists for the requested identity."""
+
+
+class CorpusReviewImportNotFound(LookupError):
+    """No persisted review-import identity exists for the requested identity."""
 
 
 class CorpusSnapshotRepository(Protocol):
@@ -114,6 +128,19 @@ class CorpusQuestionClusterRepository(Protocol):
     ) -> QuestionClusterReviewDecision: ...
 
 
+class CorpusReviewRepository(Protocol):
+    """Public relational port for one atomic mixed review-draft import."""
+
+    def record_decisions(
+        self,
+        *,
+        occurrence_decisions: Iterable[OccurrenceReviewDecision] = (),
+        section_decisions: Iterable[DiscoverySectionReviewDecision] = (),
+        cluster_decisions: Iterable[QuestionClusterReviewDecision] = (),
+        import_record: CorpusReviewImport | None = None,
+    ) -> CorpusReviewBatchResult: ...
+
+
 class CorpusBlueprintRepository(Protocol):
     """Public relational port for immutable review-only Blueprints."""
 
@@ -137,6 +164,28 @@ def _parse[TModel: BaseModel](model_type: type[TModel], payload: object) -> TMod
         return model_type.model_validate_json(payload)
     except Exception as exc:
         raise CorpusRepositoryConflict("stored corpus snapshot payload is invalid") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class _OccurrenceDecisionPlan:
+    decision: OccurrenceReviewDecision
+    replayed: bool
+    occurrence: ExamOccurrence | None = None
+    duplicate_group: RawDuplicateGroup | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SectionDecisionPlan:
+    decision: DiscoverySectionReviewDecision
+    replayed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ClusterDecisionPlan:
+    decision: QuestionClusterReviewDecision
+    replayed: bool
+    cluster: QuestionCluster | None = None
+    memberships: tuple[QuestionClusterMembership, ...] = ()
 
 
 class SQLAlchemyCorpusSnapshotRepository:
@@ -735,6 +784,122 @@ class SQLAlchemyCorpusOccurrenceRepository:
                 },
             )
 
+    @staticmethod
+    def _accepted_occurrence_for_decision(
+        conn: Connection,
+        decision_id: str,
+    ) -> ExamOccurrence | None:
+        row = (
+            conn.execute(
+                text("SELECT payload_json FROM exam_occurrences WHERE decision_id = :decision_id"),
+                {"decision_id": decision_id},
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else _parse(ExamOccurrence, row["payload_json"])
+
+    @staticmethod
+    def _accepted_group_for_decision(
+        conn: Connection,
+        decision_id: str,
+    ) -> RawDuplicateGroup | None:
+        row = (
+            conn.execute(
+                text(
+                    "SELECT payload_json FROM raw_duplicate_groups WHERE decision_id = :decision_id"
+                ),
+                {"decision_id": decision_id},
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else _parse(RawDuplicateGroup, row["payload_json"])
+
+    @classmethod
+    def _prepare_decision(
+        cls,
+        conn: Connection,
+        decision: OccurrenceReviewDecision,
+    ) -> _OccurrenceDecisionPlan:
+        """Validate all candidate and evidence invariants without writing."""
+
+        existing = cls._decision_by_idempotency(
+            conn,
+            decision.snapshot_id,
+            decision.idempotency_key,
+        )
+        if existing is not None:
+            if existing != decision:
+                raise CorpusRepositoryConflict("review idempotency key conflicts")
+            return _OccurrenceDecisionPlan(
+                decision=existing,
+                replayed=True,
+                occurrence=cls._accepted_occurrence_for_decision(conn, existing.decision_id),
+                duplicate_group=cls._accepted_group_for_decision(conn, existing.decision_id),
+            )
+        prior = cls._subject_decisions(
+            conn,
+            decision.snapshot_id,
+            decision.subject_type,
+            decision.candidate_id,
+        )
+        if prior:
+            raise CorpusRepositoryConflict("candidate already has an immutable review decision")
+        candidate = cls._candidate(conn, decision)
+        if isinstance(candidate, ExamOccurrenceCandidate):
+            cls._validate_asset_evidence(conn, decision.snapshot_id, candidate.asset_evidence)
+            validate_exam_occurrence_decision(candidate, decision)
+            accepted = (
+                build_exam_occurrence(candidate, decision)
+                if decision.decision is ReviewDecisionValue.ACCEPT
+                else None
+            )
+            return _OccurrenceDecisionPlan(
+                decision=decision,
+                replayed=False,
+                occurrence=accepted,
+            )
+
+        cls._validate_asset_evidence(conn, decision.snapshot_id, candidate.member_evidence)
+        validate_raw_duplicate_decision(candidate, decision)
+        accepted_group = (
+            build_raw_duplicate_group(candidate, decision)
+            if decision.decision is ReviewDecisionValue.ACCEPT
+            else None
+        )
+        if accepted_group is not None:
+            for item in accepted_group.member_evidence:
+                overlap = conn.execute(
+                    text(
+                        "SELECT group_id FROM raw_duplicate_group_members WHERE "
+                        "snapshot_id = :snapshot_id AND relative_path = :relative_path"
+                    ),
+                    {
+                        "snapshot_id": accepted_group.snapshot_id,
+                        "relative_path": item.relative_path,
+                    },
+                ).first()
+                if overlap is not None:
+                    raise CorpusRepositoryConflict(
+                        "accepted raw duplicate membership overlaps an existing group"
+                    )
+        return _OccurrenceDecisionPlan(
+            decision=decision,
+            replayed=False,
+            duplicate_group=accepted_group,
+        )
+
+    @staticmethod
+    def _write_decision_plan(conn: Connection, plan: _OccurrenceDecisionPlan) -> None:
+        if plan.replayed:
+            return
+        SQLAlchemyCorpusOccurrenceRepository._insert_decision(conn, plan.decision)
+        if plan.occurrence is not None:
+            SQLAlchemyCorpusOccurrenceRepository._insert_occurrence(conn, plan.occurrence)
+        if plan.duplicate_group is not None:
+            SQLAlchemyCorpusOccurrenceRepository._insert_group(conn, plan.duplicate_group)
+
     def record_decision(self, decision: OccurrenceReviewDecision) -> OccurrenceReviewDecision:
         """Append a decision and materialize accepted facts atomically."""
 
@@ -742,70 +907,9 @@ class SQLAlchemyCorpusOccurrenceRepository:
             with self._engine.begin() as conn:
                 if not self._snapshot_exists(conn, decision.snapshot_id):
                     raise CorpusSnapshotNotFound(decision.snapshot_id)
-                existing = self._decision_by_idempotency(
-                    conn,
-                    decision.snapshot_id,
-                    decision.idempotency_key,
-                )
-                if existing is not None:
-                    if existing != decision:
-                        raise CorpusRepositoryConflict("review idempotency key conflicts")
-                    return existing
-                prior = self._subject_decisions(
-                    conn,
-                    decision.snapshot_id,
-                    decision.subject_type,
-                    decision.candidate_id,
-                )
-                if prior:
-                    raise CorpusRepositoryConflict(
-                        "candidate already has an immutable review decision"
-                    )
-                candidate = self._candidate(conn, decision)
-                if isinstance(candidate, ExamOccurrenceCandidate):
-                    self._validate_asset_evidence(
-                        conn, decision.snapshot_id, candidate.asset_evidence
-                    )
-                    validate_exam_occurrence_decision(candidate, decision)
-                    accepted = (
-                        build_exam_occurrence(candidate, decision)
-                        if decision.decision is ReviewDecisionValue.ACCEPT
-                        else None
-                    )
-                    if accepted is not None:
-                        self._insert_decision(conn, decision)
-                        self._insert_occurrence(conn, accepted)
-                else:
-                    self._validate_asset_evidence(
-                        conn, decision.snapshot_id, candidate.member_evidence
-                    )
-                    validate_raw_duplicate_decision(candidate, decision)
-                    accepted_group = (
-                        build_raw_duplicate_group(candidate, decision)
-                        if decision.decision is ReviewDecisionValue.ACCEPT
-                        else None
-                    )
-                    if accepted_group is not None:
-                        for item in accepted_group.member_evidence:
-                            overlap = conn.execute(
-                                text(
-                                    "SELECT group_id FROM raw_duplicate_group_members WHERE "
-                                    "snapshot_id = :snapshot_id AND relative_path = :relative_path"
-                                ),
-                                {
-                                    "snapshot_id": accepted_group.snapshot_id,
-                                    "relative_path": item.relative_path,
-                                },
-                            ).first()
-                            if overlap is not None:
-                                raise CorpusRepositoryConflict(
-                                    "accepted raw duplicate membership overlaps an existing group"
-                                )
-                        self._insert_decision(conn, decision)
-                        self._insert_group(conn, accepted_group)
-                if decision.decision is not ReviewDecisionValue.ACCEPT:
-                    self._insert_decision(conn, decision)
-                return decision
+                plan = self._prepare_decision(conn, decision)
+                self._write_decision_plan(conn, plan)
+                return plan.decision
         except IntegrityError as exc:
             raise CorpusRepositoryConflict(
                 "review decision conflicts with immutable records"
@@ -1191,6 +1295,24 @@ class SQLAlchemyCorpusQuestionOccurrenceRepository:
         )
 
     @staticmethod
+    def _section_review_decision_row(
+        conn: Connection,
+        decision_id: str,
+    ) -> RowMapping | None:
+        return (
+            conn.execute(
+                text(
+                    "SELECT decision_id, snapshot_id, discovery_run_id, relative_path, "
+                    "payload_json FROM discovery_section_review_decisions "
+                    "WHERE decision_id = :decision_id"
+                ),
+                {"decision_id": decision_id},
+            )
+            .mappings()
+            .first()
+        )
+
+    @staticmethod
     def _validate_source_asset(
         conn: Connection,
         snapshot_id: str,
@@ -1246,7 +1368,8 @@ class SQLAlchemyCorpusQuestionOccurrenceRepository:
             exam_row = (
                 conn.execute(
                     text(
-                        "SELECT snapshot_id, source_package_id FROM exam_occurrences "
+                        "SELECT snapshot_id, source_package_id, decision_id "
+                        "FROM exam_occurrences "
                         "WHERE occurrence_id = :occurrence_id"
                     ),
                     {"occurrence_id": occurrence.exam_occurrence_id},
@@ -1257,6 +1380,13 @@ class SQLAlchemyCorpusQuestionOccurrenceRepository:
             if exam_row is None or exam_row["snapshot_id"] != snapshot.snapshot_id:
                 raise CorpusRepositoryConflict(
                     "Question Occurrence requires a persisted accepted Exam Occurrence"
+                )
+            if (
+                occurrence.occurrence_review_decision_id is not None
+                and occurrence.occurrence_review_decision_id != exam_row["decision_id"]
+            ):
+                raise CorpusRepositoryConflict(
+                    "Question Occurrence occurrence review link does not match accepted evidence"
                 )
             location = occurrence.source_location
             exam_asset = (
@@ -1302,12 +1432,42 @@ class SQLAlchemyCorpusQuestionOccurrenceRepository:
                 result is None
                 or result.source_package_id != occurrence.source_package_id
                 or result.source_sha256 != occurrence.source_sha256
-                or result.assignment_status is not DiscoveryAssignmentStatus.PROPOSED
-                or result.assigned_section is not occurrence.section
             ):
                 raise CorpusRepositoryConflict(
                     "Question Occurrence location does not match persisted discovery evidence"
                 )
+            if occurrence.section_review_decision_id is None:
+                if (
+                    result.assignment_status is not DiscoveryAssignmentStatus.PROPOSED
+                    or result.assigned_section is not occurrence.section
+                ):
+                    raise CorpusRepositoryConflict(
+                        "Question Occurrence location does not match persisted discovery evidence"
+                    )
+            else:
+                review_row = cls._section_review_decision_row(
+                    conn,
+                    occurrence.section_review_decision_id,
+                )
+                if review_row is None:
+                    raise CorpusRepositoryConflict(
+                        "Question Occurrence section review link is not persisted"
+                    )
+                section_decision = _parse(
+                    DiscoverySectionReviewDecision,
+                    review_row["payload_json"],
+                )
+                if (
+                    section_decision.snapshot_id != snapshot.snapshot_id
+                    or section_decision.discovery_run_id != discovery_run.run_id
+                    or section_decision.relative_path != location.relative_path
+                    or section_decision.is_ambiguous
+                    or section_decision.assigned_section is not occurrence.section
+                    or section_decision.evidence != result.evidence
+                ):
+                    raise CorpusRepositoryConflict(
+                        "Question Occurrence section review link does not match discovery evidence"
+                    )
             boundary = next(
                 (
                     boundary
@@ -1341,10 +1501,12 @@ class SQLAlchemyCorpusQuestionOccurrenceRepository:
                 "INSERT INTO question_occurrences "
                 "(derivation_id, occurrence_id, snapshot_id, discovery_run_id, "
                 "exam_occurrence_id, source_package_id, source_sha256, relative_path, "
-                "boundary_id, section, status, derivation_version, payload_json) VALUES "
+                "boundary_id, section, status, derivation_version, "
+                "section_review_decision_id, occurrence_review_decision_id, payload_json) VALUES "
                 "(:derivation_id, :occurrence_id, :snapshot_id, :discovery_run_id, "
                 ":exam_occurrence_id, :source_package_id, :source_sha256, :relative_path, "
-                ":boundary_id, :section, :status, :derivation_version, :payload_json)"
+                ":boundary_id, :section, :status, :derivation_version, "
+                ":section_review_decision_id, :occurrence_review_decision_id, :payload_json)"
             ),
             {
                 "derivation_id": derivation.derivation_id,
@@ -1359,6 +1521,8 @@ class SQLAlchemyCorpusQuestionOccurrenceRepository:
                 "section": occurrence.section.value,
                 "status": occurrence.status.value,
                 "derivation_version": occurrence.derivation_version,
+                "section_review_decision_id": occurrence.section_review_decision_id,
+                "occurrence_review_decision_id": occurrence.occurrence_review_decision_id,
                 "payload_json": _dump(occurrence.model_dump(mode="json")),
             },
         )
@@ -2101,6 +2265,131 @@ class SQLAlchemyCorpusQuestionClusterRepository:
             .first()
         )
 
+    @staticmethod
+    def _accepted_cluster_for_decision(
+        conn: Connection,
+        decision_id: str,
+    ) -> tuple[QuestionCluster | None, tuple[QuestionClusterMembership, ...]]:
+        cluster_row = (
+            conn.execute(
+                text(
+                    "SELECT cluster_id, payload_json FROM question_clusters "
+                    "WHERE accepted_decision_id = :decision_id"
+                ),
+                {"decision_id": decision_id},
+            )
+            .mappings()
+            .first()
+        )
+        if cluster_row is None:
+            return None, ()
+        cluster = _parse(QuestionCluster, cluster_row["payload_json"])
+        membership_rows = conn.execute(
+            text(
+                "SELECT payload_json FROM question_cluster_memberships "
+                "WHERE cluster_id = :cluster_id ORDER BY occurrence_id, membership_id"
+            ),
+            {"cluster_id": cluster.cluster_id},
+        ).mappings()
+        memberships = tuple(
+            _parse(QuestionClusterMembership, row["payload_json"]) for row in membership_rows
+        )
+        return cluster, memberships
+
+    @classmethod
+    def _prepare_decision(
+        cls,
+        conn: Connection,
+        decision: QuestionClusterReviewDecision,
+    ) -> _ClusterDecisionPlan:
+        """Validate a cluster decision without writing any rows."""
+
+        existing = cls._decision_by_idempotency(
+            conn,
+            decision.snapshot_id,
+            decision.idempotency_key,
+        )
+        if existing is not None:
+            if existing != decision:
+                raise CorpusRepositoryConflict("cluster review idempotency key conflicts")
+            cluster, memberships = cls._accepted_cluster_for_decision(
+                conn,
+                existing.decision_id,
+            )
+            return _ClusterDecisionPlan(
+                decision=existing,
+                replayed=True,
+                cluster=cluster,
+                memberships=memberships,
+            )
+        candidate_row = cls._candidate_row(conn, decision.candidate_id)
+        if candidate_row is None:
+            raise QuestionClusterCandidateNotFound(decision.candidate_id)
+        candidate = _parse(QuestionClusterCandidate, candidate_row["payload_json"])
+        candidate_set = cls._load_candidate_set(conn, candidate_row["candidate_set_id"])
+        if not any(
+            item.candidate_id == candidate.candidate_id and item == candidate
+            for item in candidate_set.candidates
+        ):
+            raise CorpusRepositoryConflict(
+                "stored cluster candidate is not bound to its candidate set"
+            )
+        if (
+            candidate.snapshot_id != decision.snapshot_id
+            or candidate.clustering_version != decision.clustering_version
+            or candidate.section is not decision.section
+            or candidate.scope.key != decision.scope.key
+            or decision.evidence != candidate.source_evidence
+        ):
+            raise CorpusRepositoryConflict(
+                "cluster review decision does not bind exact candidate evidence"
+            )
+        prior = cls._decision_for_candidate(conn, decision)
+        if prior is not None:
+            if prior != decision:
+                raise CorpusRepositoryConflict(
+                    "a candidate cannot receive conflicting review decisions"
+                )
+            cluster, memberships = cls._accepted_cluster_for_decision(
+                conn,
+                prior.decision_id,
+            )
+            return _ClusterDecisionPlan(
+                decision=prior,
+                replayed=True,
+                cluster=cluster,
+                memberships=memberships,
+            )
+        cls._validate_candidate_source(conn, candidate)
+        if decision.decision is not ReviewDecisionValue.ACCEPT:
+            return _ClusterDecisionPlan(decision=decision, replayed=False)
+        try:
+            cluster, memberships = accept_question_cluster_candidate(candidate, decision)
+        except QuestionClusteringConflict as exc:
+            raise CorpusRepositoryConflict(str(exc)) from exc
+        for membership in memberships:
+            existing_membership = cls._existing_membership(conn, membership)
+            if existing_membership is not None:
+                raise CorpusRepositoryConflict(
+                    "accepted cluster would overlap an existing primary membership"
+                )
+        return _ClusterDecisionPlan(
+            decision=decision,
+            replayed=False,
+            cluster=cluster,
+            memberships=memberships,
+        )
+
+    @staticmethod
+    def _write_decision_plan(conn: Connection, plan: _ClusterDecisionPlan) -> None:
+        if plan.replayed:
+            return
+        SQLAlchemyCorpusQuestionClusterRepository._insert_decision(conn, plan.decision)
+        if plan.cluster is not None:
+            SQLAlchemyCorpusQuestionClusterRepository._insert_cluster(conn, plan.cluster)
+            for membership in plan.memberships:
+                SQLAlchemyCorpusQuestionClusterRepository._insert_membership(conn, membership)
+
     def record_decision(
         self,
         decision: QuestionClusterReviewDecision,
@@ -2111,66 +2400,11 @@ class SQLAlchemyCorpusQuestionClusterRepository:
             with self._engine.begin() as conn:
                 if not self._snapshot_exists(conn, decision.snapshot_id):
                     raise CorpusSnapshotNotFound(decision.snapshot_id)
-                existing = self._decision_by_idempotency(
-                    conn,
-                    decision.snapshot_id,
-                    decision.idempotency_key,
-                )
-                if existing is not None:
-                    if existing != decision:
-                        raise CorpusRepositoryConflict("cluster review idempotency key conflicts")
-                    return existing
-                candidate_row = self._candidate_row(conn, decision.candidate_id)
-                if candidate_row is None:
-                    raise QuestionClusterCandidateNotFound(decision.candidate_id)
-                candidate = _parse(QuestionClusterCandidate, candidate_row["payload_json"])
-                candidate_set = self._load_candidate_set(conn, candidate_row["candidate_set_id"])
-                if not any(
-                    item.candidate_id == candidate.candidate_id and item == candidate
-                    for item in candidate_set.candidates
-                ):
-                    raise CorpusRepositoryConflict(
-                        "stored cluster candidate is not bound to its candidate set"
-                    )
-                if (
-                    candidate.snapshot_id != decision.snapshot_id
-                    or candidate.clustering_version != decision.clustering_version
-                    or candidate.section is not decision.section
-                    or candidate.scope.key != decision.scope.key
-                    or decision.evidence != candidate.source_evidence
-                ):
-                    raise CorpusRepositoryConflict(
-                        "cluster review decision does not bind exact candidate evidence"
-                    )
-                prior = self._decision_for_candidate(conn, decision)
-                if prior is not None:
-                    if prior != decision:
-                        raise CorpusRepositoryConflict(
-                            "a candidate cannot receive conflicting review decisions"
-                        )
-                    return prior
-                self._validate_candidate_source(conn, candidate)
-                self._insert_decision(conn, decision)
-                if decision.decision.value == "accept":
-                    try:
-                        cluster, memberships = accept_question_cluster_candidate(
-                            candidate,
-                            decision,
-                        )
-                    except QuestionClusteringConflict as exc:
-                        raise CorpusRepositoryConflict(str(exc)) from exc
-                    for membership in memberships:
-                        existing_membership = self._existing_membership(conn, membership)
-                        if existing_membership is not None:
-                            raise CorpusRepositoryConflict(
-                                "accepted cluster would overlap an existing primary membership"
-                            )
-                    self._insert_cluster(conn, cluster)
-                    for membership in memberships:
-                        self._insert_membership(conn, membership)
+                plan = self._prepare_decision(conn, decision)
+                self._write_decision_plan(conn, plan)
+                return plan.decision
         except IntegrityError as exc:
             raise CorpusRepositoryConflict("cluster review persistence conflict") from exc
-        return decision
 
     store_decision = record_decision
     record_review_decision = record_decision
@@ -2249,6 +2483,550 @@ class SQLAlchemyCorpusQuestionClusterRepository:
             return tuple(_parse(QuestionClusterMembership, row["payload_json"]) for row in rows)
 
 
+class SQLAlchemyCorpusReviewRepository:
+    """One-transaction adapter for mixed review-draft decisions.
+
+    This seam composes the existing occurrence and clustering validators on the
+    same connection. Discovery section decisions are stored as an append-only
+    overlay; the frozen ``DiscoveryRun`` rows are never updated here.
+    """
+
+    def __init__(self, engine: Engine | str) -> None:
+        self._engine = relational_engine(engine)
+
+    @property
+    def engine(self) -> Engine:
+        return self._engine
+
+    @staticmethod
+    def _section_decision_by_idempotency(
+        conn: Connection,
+        snapshot_id: str,
+        idempotency_key: str,
+    ) -> DiscoverySectionReviewDecision | None:
+        row = (
+            conn.execute(
+                text(
+                    "SELECT payload_json FROM discovery_section_review_decisions "
+                    "WHERE snapshot_id = :snapshot_id AND idempotency_key = :idempotency_key"
+                ),
+                {"snapshot_id": snapshot_id, "idempotency_key": idempotency_key},
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else _parse(DiscoverySectionReviewDecision, row["payload_json"])
+
+    @staticmethod
+    def _section_decision_for_subject(
+        conn: Connection,
+        decision: DiscoverySectionReviewDecision,
+    ) -> DiscoverySectionReviewDecision | None:
+        row = (
+            conn.execute(
+                text(
+                    "SELECT payload_json FROM discovery_section_review_decisions "
+                    "WHERE snapshot_id = :snapshot_id AND discovery_run_id = :run_id "
+                    "AND relative_path = :relative_path"
+                ),
+                {
+                    "snapshot_id": decision.snapshot_id,
+                    "run_id": decision.discovery_run_id,
+                    "relative_path": decision.relative_path,
+                },
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else _parse(DiscoverySectionReviewDecision, row["payload_json"])
+
+    @staticmethod
+    def _section_run_result(
+        conn: Connection,
+        decision: DiscoverySectionReviewDecision,
+    ) -> DiscoveryAssetResult:
+        run_row = (
+            conn.execute(
+                text("SELECT snapshot_id, payload_json FROM discovery_runs WHERE run_id = :run_id"),
+                {"run_id": decision.discovery_run_id},
+            )
+            .mappings()
+            .first()
+        )
+        if run_row is None:
+            raise DiscoveryRunNotFound(decision.discovery_run_id)
+        if run_row["snapshot_id"] != decision.snapshot_id:
+            raise CorpusRepositoryConflict("section decision does not bind its discovery run")
+        run = _parse(DiscoveryRun, run_row["payload_json"])
+        if run.snapshot_id != decision.snapshot_id or run.run_id != decision.discovery_run_id:
+            raise CorpusRepositoryConflict("stored discovery run identity is inconsistent")
+        result = next(
+            (item for item in run.results if item.relative_path == decision.relative_path),
+            None,
+        )
+        if result is None:
+            raise CorpusRepositoryConflict(
+                "section decision references a path absent from the frozen discovery run"
+            )
+        result_row = (
+            conn.execute(
+                text(
+                    "SELECT snapshot_id, payload_json FROM discovery_asset_results "
+                    "WHERE run_id = :run_id AND relative_path = :relative_path"
+                ),
+                {
+                    "run_id": decision.discovery_run_id,
+                    "relative_path": decision.relative_path,
+                },
+            )
+            .mappings()
+            .first()
+        )
+        if (
+            result_row is None
+            or result_row["snapshot_id"] != decision.snapshot_id
+            or _parse(DiscoveryAssetResult, result_row["payload_json"]) != result
+        ):
+            raise CorpusRepositoryConflict("stored discovery result is inconsistent with its run")
+        return result
+
+    @classmethod
+    def _prepare_section_decision(
+        cls,
+        conn: Connection,
+        decision: DiscoverySectionReviewDecision,
+    ) -> _SectionDecisionPlan:
+        existing = cls._section_decision_by_idempotency(
+            conn,
+            decision.snapshot_id,
+            decision.idempotency_key,
+        )
+        if existing is not None:
+            if existing != decision:
+                raise CorpusRepositoryConflict("section review idempotency key conflicts")
+            return _SectionDecisionPlan(decision=existing, replayed=True)
+        prior = cls._section_decision_for_subject(conn, decision)
+        if prior is not None:
+            raise CorpusRepositoryConflict(
+                "discovery asset already has an immutable section review decision"
+            )
+        result = cls._section_run_result(conn, decision)
+        if (
+            result.snapshot_id != decision.snapshot_id
+            or result.run_id != decision.discovery_run_id
+            or result.relative_path != decision.relative_path
+            or decision.evidence != result.evidence
+        ):
+            raise CorpusRepositoryConflict(
+                "section review decision does not bind exact discovery evidence"
+            )
+        if any(
+            evidence.source_package_id != result.source_package_id
+            or evidence.source_sha256 != result.source_sha256
+            for evidence in decision.evidence
+        ):
+            raise CorpusRepositoryConflict("section review evidence does not bind the source asset")
+        return _SectionDecisionPlan(decision=decision, replayed=False)
+
+    @staticmethod
+    def _insert_section_decision(
+        conn: Connection,
+        decision: DiscoverySectionReviewDecision,
+    ) -> None:
+        conn.execute(
+            text(
+                "INSERT INTO discovery_section_review_decisions "
+                "(decision_id, snapshot_id, discovery_run_id, relative_path, assigned_section, "
+                "ambiguous, reviewer_user_id, trace_id, idempotency_key, occurred_at, "
+                "evidence_json, reason, payload_json) VALUES "
+                "(:decision_id, :snapshot_id, :discovery_run_id, :relative_path, "
+                ":assigned_section, :ambiguous, :reviewer_user_id, :trace_id, "
+                ":idempotency_key, :occurred_at, :evidence_json, :reason, :payload_json)"
+            ),
+            {
+                "decision_id": decision.decision_id,
+                "snapshot_id": decision.snapshot_id,
+                "discovery_run_id": decision.discovery_run_id,
+                "relative_path": decision.relative_path,
+                "assigned_section": (
+                    decision.assigned_section.value
+                    if decision.assigned_section is not None
+                    else None
+                ),
+                "ambiguous": decision.ambiguous,
+                "reviewer_user_id": decision.reviewer_user_id,
+                "trace_id": decision.trace_id,
+                "idempotency_key": decision.idempotency_key,
+                "occurred_at": decision.occurred_at.isoformat(),
+                "evidence_json": _dump(
+                    [item.model_dump(mode="json") for item in decision.evidence]
+                ),
+                "reason": decision.reason,
+                "payload_json": _dump(decision.model_dump(mode="json")),
+            },
+        )
+
+    @staticmethod
+    def _import_by_idempotency(
+        conn: Connection,
+        snapshot_id: str,
+        idempotency_key: str,
+    ) -> CorpusReviewImport | None:
+        row = (
+            conn.execute(
+                text(
+                    "SELECT payload_json FROM corpus_review_imports "
+                    "WHERE snapshot_id = :snapshot_id AND idempotency_key = :idempotency_key"
+                ),
+                {"snapshot_id": snapshot_id, "idempotency_key": idempotency_key},
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else _parse(CorpusReviewImport, row["payload_json"])
+
+    @staticmethod
+    def _import_by_id(conn: Connection, import_id: str) -> CorpusReviewImport | None:
+        row = (
+            conn.execute(
+                text("SELECT payload_json FROM corpus_review_imports WHERE import_id = :import_id"),
+                {"import_id": import_id},
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else _parse(CorpusReviewImport, row["payload_json"])
+
+    @staticmethod
+    def _insert_import(conn: Connection, review_import: CorpusReviewImport) -> None:
+        conn.execute(
+            text(
+                "INSERT INTO corpus_review_imports "
+                "(import_id, snapshot_id, idempotency_key, payload_digest, reviewer_user_id, "
+                "occurred_at, decision_ids_json, payload_json) VALUES "
+                "(:import_id, :snapshot_id, :idempotency_key, :payload_digest, "
+                ":reviewer_user_id, :occurred_at, :decision_ids_json, :payload_json)"
+            ),
+            {
+                "import_id": review_import.import_id,
+                "snapshot_id": review_import.snapshot_id,
+                "idempotency_key": review_import.idempotency_key,
+                "payload_digest": review_import.payload_digest,
+                "reviewer_user_id": review_import.reviewer_user_id,
+                "occurred_at": review_import.occurred_at.isoformat(),
+                "decision_ids_json": _dump(review_import.decision_ids),
+                "payload_json": _dump(review_import.model_dump(mode="json")),
+            },
+        )
+
+    @staticmethod
+    def _decision_rows_by_id(conn: Connection, decision_id: str) -> tuple[str, ...]:
+        tables = (
+            "occurrence_review_decisions",
+            "discovery_section_review_decisions",
+            "question_cluster_decisions",
+        )
+        return tuple(
+            table
+            for table in tables
+            if conn.execute(
+                text(f"SELECT 1 FROM {table} WHERE decision_id = :decision_id"),
+                {"decision_id": decision_id},
+            ).first()
+            is not None
+        )
+
+    @staticmethod
+    def _decision_rows_by_idempotency(
+        conn: Connection,
+        snapshot_id: str,
+        idempotency_key: str,
+    ) -> tuple[str, ...]:
+        tables = (
+            "occurrence_review_decisions",
+            "discovery_section_review_decisions",
+            "question_cluster_decisions",
+        )
+        return tuple(
+            table
+            for table in tables
+            if conn.execute(
+                text(
+                    f"SELECT 1 FROM {table} WHERE snapshot_id = :snapshot_id "
+                    "AND idempotency_key = :idempotency_key"
+                ),
+                {"snapshot_id": snapshot_id, "idempotency_key": idempotency_key},
+            ).first()
+            is not None
+        )
+
+    def record_decisions(
+        self,
+        *,
+        occurrence_decisions: Iterable[OccurrenceReviewDecision] = (),
+        section_decisions: Iterable[DiscoverySectionReviewDecision] = (),
+        cluster_decisions: Iterable[QuestionClusterReviewDecision] = (),
+        import_record: CorpusReviewImport | None = None,
+        review_import: CorpusReviewImport | None = None,
+    ) -> CorpusReviewBatchResult:
+        """Validate and atomically record a mixed review import."""
+
+        if import_record is not None and review_import is not None:
+            if import_record != review_import:
+                raise CorpusRepositoryConflict("review import aliases conflict")
+        review_import = import_record if import_record is not None else review_import
+        occurrences = tuple(occurrence_decisions)
+        sections = tuple(section_decisions)
+        clusters = tuple(cluster_decisions)
+        all_decisions: tuple[
+            OccurrenceReviewDecision
+            | DiscoverySectionReviewDecision
+            | QuestionClusterReviewDecision,
+            ...,
+        ] = (*occurrences, *sections, *clusters)
+        if not all_decisions:
+            raise CorpusRepositoryConflict("review decision batch cannot be empty")
+        if any(not isinstance(item, OccurrenceReviewDecision) for item in occurrences):
+            raise CorpusRepositoryConflict("occurrence decision batch contains an invalid record")
+        if any(not isinstance(item, DiscoverySectionReviewDecision) for item in sections):
+            raise CorpusRepositoryConflict("section decision batch contains an invalid record")
+        if any(not isinstance(item, QuestionClusterReviewDecision) for item in clusters):
+            raise CorpusRepositoryConflict("cluster decision batch contains an invalid record")
+        expected_snapshot = all_decisions[0].snapshot_id
+        if any(item.snapshot_id != expected_snapshot for item in all_decisions):
+            raise CorpusRepositoryConflict("review decisions must bind one snapshot")
+        if len({item.decision_id for item in all_decisions}) != len(all_decisions):
+            raise CorpusRepositoryConflict("review decision identities must be unique in a batch")
+        if len({item.idempotency_key for item in all_decisions}) != len(all_decisions):
+            raise CorpusRepositoryConflict("review idempotency keys must be unique in a batch")
+        if review_import is not None:
+            ordered_ids = tuple(item.decision_id for item in all_decisions)
+            if review_import.snapshot_id != expected_snapshot or set(
+                review_import.decision_ids
+            ) != set(ordered_ids):
+                raise CorpusRepositoryConflict("review import does not bind the decision batch")
+            if any(
+                item.reviewer_user_id != review_import.reviewer_user_id for item in all_decisions
+            ):
+                raise CorpusRepositoryConflict(
+                    "review import reviewer must match every decision reviewer"
+                )
+
+        try:
+            with self._engine.begin() as conn:
+                if not SQLAlchemyCorpusOccurrenceRepository._snapshot_exists(
+                    conn,
+                    expected_snapshot,
+                ):
+                    raise CorpusSnapshotNotFound(expected_snapshot)
+
+                existing_import: CorpusReviewImport | None = None
+                if review_import is not None:
+                    existing_import = self._import_by_idempotency(
+                        conn,
+                        review_import.snapshot_id,
+                        review_import.idempotency_key,
+                    )
+                    import_by_id = self._import_by_id(conn, review_import.import_id)
+                    if existing_import is not None and existing_import != review_import:
+                        raise CorpusRepositoryConflict("review import idempotency key conflicts")
+                    if import_by_id is not None and import_by_id != review_import:
+                        raise CorpusRepositoryConflict("review import identity conflicts")
+
+                local_keys: set[str] = set()
+                for item in all_decisions:
+                    if item.idempotency_key in local_keys:
+                        raise CorpusRepositoryConflict(
+                            "review idempotency keys must be unique in a batch"
+                        )
+                    local_keys.add(item.idempotency_key)
+                    id_rows = self._decision_rows_by_id(conn, item.decision_id)
+                    expected_table = (
+                        "occurrence_review_decisions"
+                        if isinstance(item, OccurrenceReviewDecision)
+                        else (
+                            "discovery_section_review_decisions"
+                            if isinstance(item, DiscoverySectionReviewDecision)
+                            else "question_cluster_decisions"
+                        )
+                    )
+                    if any(table != expected_table for table in id_rows):
+                        raise CorpusRepositoryConflict(
+                            "review decision identity conflicts across decision kinds"
+                        )
+                    key_rows = self._decision_rows_by_idempotency(
+                        conn,
+                        expected_snapshot,
+                        item.idempotency_key,
+                    )
+                    if any(table != expected_table for table in key_rows):
+                        raise CorpusRepositoryConflict(
+                            "review idempotency key conflicts across decision kinds"
+                        )
+
+                # Complete validation phase: no insert occurs before every
+                # candidate, evidence, replay, and overlap plan is ready.
+                occurrence_plans = tuple(
+                    SQLAlchemyCorpusOccurrenceRepository._prepare_decision(conn, item)
+                    for item in occurrences
+                )
+                section_plans = tuple(
+                    self._prepare_section_decision(conn, item) for item in sections
+                )
+                cluster_plans = tuple(
+                    SQLAlchemyCorpusQuestionClusterRepository._prepare_decision(conn, item)
+                    for item in clusters
+                )
+                planned_group_paths: set[str] = set()
+                for occurrence_plan in occurrence_plans:
+                    if occurrence_plan.duplicate_group is None or occurrence_plan.replayed:
+                        continue
+                    paths = {
+                        item.relative_path
+                        for item in occurrence_plan.duplicate_group.member_evidence
+                    }
+                    if planned_group_paths.intersection(paths):
+                        raise CorpusRepositoryConflict(
+                            "accepted raw duplicate memberships overlap in one batch"
+                        )
+                    planned_group_paths.update(paths)
+                planned_cluster_members: set[tuple[str, str, str, str]] = set()
+                for cluster_plan in cluster_plans:
+                    if cluster_plan.replayed:
+                        continue
+                    for membership in cluster_plan.memberships:
+                        key = (
+                            membership.snapshot_id,
+                            membership.clustering_version,
+                            membership.scope.key,
+                            membership.occurrence_id,
+                        )
+                        if key in planned_cluster_members:
+                            raise CorpusRepositoryConflict(
+                                "accepted cluster memberships overlap in one batch"
+                            )
+                        planned_cluster_members.add(key)
+
+                for occurrence_plan in occurrence_plans:
+                    SQLAlchemyCorpusOccurrenceRepository._write_decision_plan(conn, occurrence_plan)
+                for section_plan in section_plans:
+                    if not section_plan.replayed:
+                        self._insert_section_decision(conn, section_plan.decision)
+                for cluster_plan in cluster_plans:
+                    SQLAlchemyCorpusQuestionClusterRepository._write_decision_plan(
+                        conn, cluster_plan
+                    )
+                if review_import is not None and existing_import is None:
+                    self._insert_import(conn, review_import)
+
+                return CorpusReviewBatchResult(
+                    snapshot_id=expected_snapshot,
+                    recorded_count=(
+                        sum(not plan.replayed for plan in occurrence_plans)
+                        + sum(not plan.replayed for plan in section_plans)
+                        + sum(not plan.replayed for plan in cluster_plans)
+                    ),
+                    replayed_count=(
+                        sum(plan.replayed for plan in occurrence_plans)
+                        + sum(plan.replayed for plan in section_plans)
+                        + sum(plan.replayed for plan in cluster_plans)
+                    ),
+                    decision_ids=(
+                        review_import.decision_ids
+                        if review_import is not None
+                        else tuple(item.decision_id for item in all_decisions)
+                    ),
+                    occurrence_decisions=tuple(plan.decision for plan in occurrence_plans),
+                    section_decisions=tuple(plan.decision for plan in section_plans),
+                    cluster_decisions=tuple(plan.decision for plan in cluster_plans),
+                    accepted_occurrences=tuple(
+                        plan.occurrence for plan in occurrence_plans if plan.occurrence is not None
+                    ),
+                    accepted_duplicate_groups=tuple(
+                        plan.duplicate_group
+                        for plan in occurrence_plans
+                        if plan.duplicate_group is not None
+                    ),
+                    accepted_clusters=tuple(
+                        plan.cluster for plan in cluster_plans if plan.cluster is not None
+                    ),
+                    accepted_memberships=tuple(
+                        membership for plan in cluster_plans for membership in plan.memberships
+                    ),
+                    review_import=review_import,
+                )
+        except OccurrenceReviewConflict as exc:
+            raise CorpusRepositoryConflict(str(exc)) from exc
+        except IntegrityError as exc:
+            raise CorpusRepositoryConflict("mixed review persistence conflict") from exc
+
+    record_batch = record_decisions
+    record_review_decisions = record_decisions
+    record_decision_batch = record_decisions
+
+    def list_section_decisions(
+        self,
+        snapshot_id: str,
+        discovery_run_id: str | None = None,
+    ) -> tuple[DiscoverySectionReviewDecision, ...]:
+        query = (
+            "SELECT payload_json FROM discovery_section_review_decisions "
+            "WHERE snapshot_id = :snapshot_id"
+        )
+        params: dict[str, object] = {"snapshot_id": snapshot_id}
+        if discovery_run_id is not None:
+            query += " AND discovery_run_id = :discovery_run_id"
+            params["discovery_run_id"] = discovery_run_id
+        query += " ORDER BY occurred_at, decision_id"
+        with self._engine.connect() as conn:
+            rows = conn.execute(text(query), params).mappings()
+            return tuple(
+                _parse(DiscoverySectionReviewDecision, row["payload_json"]) for row in rows
+            )
+
+    def get_section_decision(self, decision_id: str) -> DiscoverySectionReviewDecision:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT payload_json FROM discovery_section_review_decisions "
+                        "WHERE decision_id = :decision_id"
+                    ),
+                    {"decision_id": decision_id},
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                raise DiscoverySectionReviewDecisionNotFound(decision_id)
+            return _parse(DiscoverySectionReviewDecision, row["payload_json"])
+
+    def get_import(self, import_id: str) -> CorpusReviewImport:
+        with self._engine.connect() as conn:
+            review_import = self._import_by_id(conn, import_id)
+            if review_import is None:
+                raise CorpusReviewImportNotFound(import_id)
+            return review_import
+
+    def list_imports(self, snapshot_id: str) -> tuple[CorpusReviewImport, ...]:
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT payload_json FROM corpus_review_imports "
+                    "WHERE snapshot_id = :snapshot_id ORDER BY occurred_at, import_id"
+                ),
+                {"snapshot_id": snapshot_id},
+            ).mappings()
+            return tuple(_parse(CorpusReviewImport, row["payload_json"]) for row in rows)
+
+
+SQLiteCorpusReviewRepository = SQLAlchemyCorpusReviewRepository
+RelationalCorpusReviewRepository = SQLAlchemyCorpusReviewRepository
+SQLAlchemyCorpusReviewDecisionRepository = SQLAlchemyCorpusReviewRepository
+RelationalCorpusReviewDecisionRepository = SQLAlchemyCorpusReviewRepository
+SQLiteCorpusReviewDecisionRepository = SQLAlchemyCorpusReviewRepository
+
+
 class CorpusBlueprintNotFound(LookupError):
     """No persisted Blueprint exists for the requested identity."""
 
@@ -2278,7 +3056,9 @@ class SQLAlchemyCorpusBlueprintRepository:
         return (
             conn.execute(
                 text(
-                    "SELECT payload_json FROM corpus_blueprints WHERE blueprint_id = :blueprint_id"
+                    "SELECT derivation_id, candidate_set_id, payload_json "
+                    "FROM corpus_blueprints "
+                    "WHERE blueprint_id = :blueprint_id"
                 ),
                 {"blueprint_id": blueprint_id},
             )
@@ -2296,15 +3076,11 @@ class SQLAlchemyCorpusBlueprintRepository:
         derivation_row = (
             conn.execute(
                 text(
-                    "SELECT payload_json FROM question_occurrence_derivations "
-                    "WHERE snapshot_id = :snapshot_id AND discovery_run_id = :discovery_run_id "
-                    "AND derivation_version = :derivation_version"
+                    "SELECT snapshot_id, discovery_run_id, derivation_id, derivation_version, "
+                    "payload_json FROM question_occurrence_derivations "
+                    "WHERE derivation_id = :derivation_id"
                 ),
-                {
-                    "snapshot_id": blueprint.snapshot_id,
-                    "discovery_run_id": blueprint.discovery_run_id,
-                    "derivation_version": blueprint.derivation_version,
-                },
+                {"derivation_id": blueprint.derivation_id},
             )
             .mappings()
             .first()
@@ -2313,19 +3089,49 @@ class SQLAlchemyCorpusBlueprintRepository:
             raise CorpusRepositoryConflict(
                 "Blueprint denominator requires a persisted Question Occurrence derivation"
             )
+        if (
+            derivation_row["snapshot_id"] != blueprint.snapshot_id
+            or derivation_row["discovery_run_id"] != blueprint.discovery_run_id
+            or derivation_row["derivation_id"] != blueprint.derivation_id
+            or derivation_row["derivation_version"] != blueprint.derivation_version
+        ):
+            raise CorpusRepositoryConflict(
+                "Blueprint denominator derivation does not match immutable bindings"
+            )
         derivation = _parse(QuestionOccurrenceDerivation, derivation_row["payload_json"])
         required_upstream_blockers = derivation.blocked_count
-        candidate_blockers = conn.execute(
-            text(
-                "SELECT MAX(upstream_blocker_count) FROM question_cluster_candidate_sets "
-                "WHERE snapshot_id = :snapshot_id AND clustering_version = :clustering_version"
-            ),
-            {
-                "snapshot_id": blueprint.snapshot_id,
-                "clustering_version": blueprint.clustering_version,
-            },
-        ).scalar_one_or_none()
-        required_upstream_blockers = max(required_upstream_blockers, candidate_blockers or 0)
+        candidate_set_row = (
+            conn.execute(
+                text(
+                    "SELECT candidate_set_id, snapshot_id, clustering_version, payload_json "
+                    "FROM question_cluster_candidate_sets "
+                    "WHERE candidate_set_id = :candidate_set_id"
+                ),
+                {"candidate_set_id": blueprint.candidate_set_id},
+            )
+            .mappings()
+            .first()
+        )
+        if candidate_set_row is None:
+            raise CorpusRepositoryConflict(
+                "Blueprint denominator requires a persisted Question Cluster candidate set"
+            )
+        candidate_set = _parse(QuestionClusterCandidateSet, candidate_set_row["payload_json"])
+        if (
+            candidate_set_row["candidate_set_id"] != candidate_set.candidate_set_id
+            or candidate_set.candidate_set_id != blueprint.candidate_set_id
+            or candidate_set.snapshot_id != blueprint.snapshot_id
+            or candidate_set_row["snapshot_id"] != blueprint.snapshot_id
+            or candidate_set.clustering_version != blueprint.clustering_version
+            or candidate_set_row["clustering_version"] != blueprint.clustering_version
+        ):
+            raise CorpusRepositoryConflict(
+                "Blueprint denominator candidate set does not match immutable bindings"
+            )
+        required_upstream_blockers = max(
+            required_upstream_blockers,
+            candidate_set.upstream_blocker_count,
+        )
         if blueprint.coverage_report.upstream_blocker_count < required_upstream_blockers:
             raise CorpusRepositoryConflict("Blueprint omits persisted upstream blockers")
 
@@ -2344,7 +3150,22 @@ class SQLAlchemyCorpusBlueprintRepository:
                 "Blueprint denominator requires a persisted discovery run"
             )
         discovery = _parse(DiscoveryRun, discovery_row["payload_json"])
-        persisted_unassigned = sum(result.assigned_section is None for result in discovery.results)
+        reviewed_sections = conn.execute(
+            text(
+                "SELECT relative_path FROM discovery_section_review_decisions "
+                "WHERE snapshot_id = :snapshot_id AND discovery_run_id = :discovery_run_id "
+                "AND ambiguous = 0 AND assigned_section IS NOT NULL"
+            ),
+            {
+                "snapshot_id": blueprint.snapshot_id,
+                "discovery_run_id": blueprint.discovery_run_id,
+            },
+        ).mappings()
+        reviewed_paths = {row["relative_path"] for row in reviewed_sections}
+        persisted_unassigned = sum(
+            result.assigned_section is None and result.relative_path not in reviewed_paths
+            for result in discovery.results
+        )
         if blueprint.coverage_report.unassigned_occurrence_count != persisted_unassigned:
             raise CorpusRepositoryConflict("Blueprint omits persisted unassigned findings")
         counts = {
@@ -2454,12 +3275,14 @@ class SQLAlchemyCorpusBlueprintRepository:
         conn.execute(
             text(
                 "INSERT INTO corpus_blueprints "
-                "(blueprint_id, schema_version, snapshot_id, discovery_run_id, "
+                "(blueprint_id, schema_version, snapshot_id, discovery_run_id, derivation_id, "
+                "candidate_set_id, "
                 "derivation_version, canonical_version, clustering_version, policy_version, "
                 "scope, scope_kind, institution_id, source_digest, accepted_decision_ids_json, "
                 "ranked_cluster_count, unassigned_occurrence_count, upstream_blocker_count, "
                 "complete, review_required, published, payload_json) VALUES "
-                "(:blueprint_id, :schema_version, :snapshot_id, :discovery_run_id, "
+                "(:blueprint_id, :schema_version, :snapshot_id, :discovery_run_id, :derivation_id, "
+                ":candidate_set_id, "
                 ":derivation_version, :canonical_version, :clustering_version, :policy_version, "
                 ":scope, :scope_kind, :institution_id, :source_digest, "
                 ":accepted_decision_ids_json, :ranked_cluster_count, "
@@ -2471,6 +3294,8 @@ class SQLAlchemyCorpusBlueprintRepository:
                 "schema_version": blueprint.schema_version,
                 "snapshot_id": blueprint.snapshot_id,
                 "discovery_run_id": blueprint.discovery_run_id,
+                "derivation_id": blueprint.derivation_id,
+                "candidate_set_id": blueprint.candidate_set_id,
                 "derivation_version": blueprint.derivation_version,
                 "canonical_version": blueprint.canonical_version,
                 "clustering_version": blueprint.clustering_version,
@@ -2608,6 +3433,11 @@ class SQLAlchemyCorpusBlueprintRepository:
         if row is None:
             raise CorpusBlueprintNotFound(blueprint_id)
         blueprint = _parse(CorpusDerivedBlueprint, row["payload_json"])
+        if (
+            row["derivation_id"] != blueprint.derivation_id
+            or row["candidate_set_id"] != blueprint.candidate_set_id
+        ):
+            raise CorpusRepositoryConflict("stored Blueprint source binding is corrupted")
         report_row = (
             conn.execute(
                 text(
@@ -2721,10 +3551,13 @@ RelationalCorpusQuestionOccurrenceRepository = SQLAlchemyCorpusQuestionOccurrenc
 __all__ = [
     "CorpusRepositoryConflict",
     "CorpusSnapshotNotFound",
+    "DiscoverySectionReviewDecisionNotFound",
+    "CorpusReviewImportNotFound",
     "CorpusSnapshotRepository",
     "CorpusDiscoveryRepository",
     "CorpusQuestionOccurrenceRepository",
     "CorpusQuestionClusterRepository",
+    "CorpusReviewRepository",
     "CorpusBlueprintRepository",
     "CorpusBlueprintNotFound",
     "DiscoveryRunNotFound",
@@ -2746,6 +3579,12 @@ __all__ = [
     "RelationalCorpusQuestionClusterRepository",
     "SQLAlchemyCorpusQuestionClusterRepository",
     "SQLiteCorpusQuestionClusterRepository",
+    "RelationalCorpusReviewRepository",
+    "SQLAlchemyCorpusReviewRepository",
+    "SQLiteCorpusReviewRepository",
+    "RelationalCorpusReviewDecisionRepository",
+    "SQLAlchemyCorpusReviewDecisionRepository",
+    "SQLiteCorpusReviewDecisionRepository",
     "RelationalCorpusBlueprintRepository",
     "SQLAlchemyCorpusBlueprintRepository",
     "SQLiteCorpusBlueprintRepository",

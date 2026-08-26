@@ -151,6 +151,7 @@ def derive_corpus_blueprint(
     *,
     snapshot_id: str,
     derivation: QuestionOccurrenceDerivation,
+    candidate_set_id: str,
     clusters: Iterable[QuestionCluster] = (),
     memberships: Iterable[QuestionClusterMembership] = (),
     decisions: Iterable[QuestionClusterReviewDecision] = (),
@@ -289,6 +290,8 @@ def derive_corpus_blueprint(
     source_payload = {
         "snapshot_id": snapshot_id,
         "discovery_run_id": derivation.discovery_run_id,
+        "derivation_id": derivation.derivation_id,
+        "candidate_set_id": candidate_set_id,
         "derivation_version": derivation.derivation_version,
         "canonical_version": derivation.occurrences[0].derivation_version
         if derivation.occurrences
@@ -455,6 +458,8 @@ def derive_corpus_blueprint(
         schema_version=BLUEPRINT_SCHEMA_VERSION,
         snapshot_id=snapshot_id,
         discovery_run_id=derivation.discovery_run_id,
+        derivation_id=derivation.derivation_id,
+        candidate_set_id=candidate_set_id,
         derivation_version=derivation.derivation_version,
         canonical_version=report.canonical_version,
         clustering_version=selected_clustering_version,

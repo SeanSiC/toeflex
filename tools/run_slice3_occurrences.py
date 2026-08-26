@@ -15,6 +15,7 @@ from pathlib import Path
 from toeflex_cloud.corpus_intelligence import (
     CorpusSnapshot,
     OccurrenceCandidateSet,
+    OccurrenceReviewDecision,
     SQLAlchemyCorpusOccurrenceRepository,
     SQLAlchemyCorpusSnapshotRepository,
     generate_occurrence_candidates,
@@ -90,12 +91,13 @@ def _write_staged_bundle(
     snapshot: CorpusSnapshot,
     *,
     candidate_set: OccurrenceCandidateSet,
+    decisions: tuple[OccurrenceReviewDecision, ...],
     output: Path,
     duration_seconds: float,
     persisted: bool,
 ) -> dict[str, object]:
     candidate_payload = candidate_set.model_dump(mode="json")
-    metrics = review_metrics(candidate_set)
+    metrics = review_metrics(candidate_set, decisions)
     candidate_manifest = {
         "artifact_schema_version": "slice3.occurrence-candidates.v1",
         "complete": True,
@@ -118,11 +120,11 @@ def _write_staged_bundle(
             "evidence",
             "reason",
         ],
-        "decisions": [],
+        "decisions": [decision.model_dump(mode="json") for decision in decisions],
         "human_review_required": True,
         "message": (
-            "Candidates are deterministic proposals only. No candidate has been reviewed "
-            "or automatically accepted."
+            "Candidates are deterministic proposals only. Recorded decisions are audited "
+            "human inputs; no candidate is automatically accepted."
         ),
         "snapshot_id": snapshot.snapshot_id,
     }
@@ -136,8 +138,8 @@ def _write_staged_bundle(
             "raw_duplicate_candidate_count": len(candidate_set.raw_duplicate_candidates),
         },
         "persisted": persisted,
-        "real_candidates_reviewed": False,
-        "review_required": True,
+        "real_candidates_reviewed": bool(decisions),
+        "review_required": bool(metrics["unresolved_count"] or metrics["ambiguous_count"]),
         "run_id": snapshot.snapshot_id,
         "snapshot_id": snapshot.snapshot_id,
         "status": "passed",
@@ -170,6 +172,7 @@ def _resolve_existing_bundle(
     output: Path,
     snapshot_id: str,
     candidate_set: OccurrenceCandidateSet,
+    decisions: tuple[OccurrenceReviewDecision, ...],
     persisted: bool,
 ) -> dict[str, object]:
     """Accept only a complete, byte-integrity-checked idempotent replay."""
@@ -195,7 +198,7 @@ def _resolve_existing_bundle(
         or run_manifest.get("status") != "passed"
         or run_manifest.get("snapshot_id") != snapshot_id
         or run_manifest.get("persisted") is not persisted
-        or run_manifest.get("real_candidates_reviewed") is not False
+        or run_manifest.get("real_candidates_reviewed") is not bool(decisions)
         or not isinstance(candidate_manifest, dict)
         or candidate_manifest.get("complete") is not True
         or candidate_manifest.get("snapshot_id") != snapshot_id
@@ -203,7 +206,8 @@ def _resolve_existing_bundle(
         or not isinstance(review_template, dict)
         or review_template.get("complete") is not True
         or review_template.get("snapshot_id") != snapshot_id
-        or review_template.get("decisions") != []
+        or review_template.get("decisions")
+        != [decision.model_dump(mode="json") for decision in decisions]
         or not isinstance(artifact_manifest, dict)
         or artifact_manifest.get("complete") is not True
         or artifact_manifest.get("snapshot_id") != snapshot_id
@@ -230,6 +234,7 @@ def publish_artifact(
     snapshot: CorpusSnapshot,
     candidate_set: OccurrenceCandidateSet,
     *,
+    decisions: tuple[OccurrenceReviewDecision, ...] = (),
     output: Path,
     duration_seconds: float,
     persisted: bool,
@@ -237,13 +242,20 @@ def publish_artifact(
     """Publish a complete candidate/review bundle using one directory rename."""
 
     if output.exists():
-        return _resolve_existing_bundle(output, snapshot.snapshot_id, candidate_set, persisted)
+        return _resolve_existing_bundle(
+            output,
+            snapshot.snapshot_id,
+            candidate_set,
+            decisions,
+            persisted,
+        )
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.staging-", dir=output.parent))
     try:
         manifest = _write_staged_bundle(
             snapshot,
             candidate_set=candidate_set,
+            decisions=decisions,
             output=stage,
             duration_seconds=duration_seconds,
             persisted=persisted,
@@ -255,6 +267,7 @@ def publish_artifact(
                 output,
                 snapshot.snapshot_id,
                 candidate_set,
+                decisions,
                 persisted,
             )
         stage = Path()
@@ -276,17 +289,21 @@ def run(
     started = time.monotonic()
     snapshot = _load_snapshot(snapshot_path)
     candidate_set = generate_occurrence_candidates(snapshot)
+    decisions: tuple[OccurrenceReviewDecision, ...] = ()
     persisted = False
     if database_url is not None:
         SQLAlchemyCorpusSnapshotRepository(database_url).store_snapshot(snapshot)
-        SQLAlchemyCorpusOccurrenceRepository(database_url).store_candidate_set(
+        repository = SQLAlchemyCorpusOccurrenceRepository(database_url)
+        repository.store_candidate_set(
             snapshot,
             candidate_set,
         )
+        decisions = repository.list_decisions(snapshot.snapshot_id)
         persisted = True
     return publish_artifact(
         snapshot,
         candidate_set,
+        decisions=decisions,
         output=output,
         duration_seconds=time.monotonic() - started,
         persisted=persisted,

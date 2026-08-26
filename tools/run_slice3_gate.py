@@ -40,7 +40,12 @@ SLICE3_TESTS: tuple[str, ...] = (
     "tests/integration/test_slice3_blueprint_repository.py",
     "tests/integration/test_slice3_blueprint_cli.py",
     "tests/domain/test_slice3_reproducibility.py",
+    "tests/domain/test_slice3_review_import_domain.py",
+    "tests/integration/test_slice3_review_import_repository.py",
+    "tests/integration/test_slice3_review_import_service.py",
+    "tests/contract/test_slice3_review_import_api.py",
     "tests/uat/test_slice3_gate.py",
+    "tests/uat/test_slice3_review_api.py",
     "tests/integration/test_migrations.py",
 )
 
@@ -55,6 +60,30 @@ def _slice3_module_inputs() -> tuple[Path, ...]:
         inputs.update(
             path.relative_to(REPOSITORY_ROOT) for path in (REPOSITORY_ROOT / root).rglob("*.py")
         )
+    return tuple(sorted(inputs))
+
+
+def _review_web_inputs() -> tuple[Path, ...]:
+    root = REPOSITORY_ROOT / "apps" / "web"
+    inputs = {
+        path.relative_to(REPOSITORY_ROOT)
+        for path in (root / "src").rglob("*")
+        if path.is_file() and path.suffix in {".css", ".ts", ".tsx"}
+    }
+    inputs.update(
+        Path("apps/web") / name
+        for name in (
+            ".prettierignore",
+            ".prettierrc.json",
+            "eslint.config.js",
+            "index.html",
+            "package.json",
+            "pnpm-lock.yaml",
+            "tsconfig.json",
+            "vite.config.ts",
+            "vitest.config.ts",
+        )
+    )
     return tuple(sorted(inputs))
 
 
@@ -90,6 +119,8 @@ REQUIRED_INPUTS: tuple[Path, ...] = (
             "apps/cloud_control_plane/migrations/versions/20260824_0010_slice3_question_occurrences.py",
             "apps/cloud_control_plane/migrations/versions/20260824_0011_slice3_question_clusters.py",
             "apps/cloud_control_plane/migrations/versions/20260824_0012_slice3_blueprint.py",
+            "apps/cloud_control_plane/migrations/versions/20260824_0013_slice3_review_import.py",
+            "apps/cloud_control_plane/src/toeflex_cloud/application.py",
             "tools/migrations.py",
             "tools/run_foundation_gate.py",
             "tools/run_slice3_inventory.py",
@@ -101,10 +132,12 @@ REQUIRED_INPUTS: tuple[Path, ...] = (
             "tools/run_slice3_blueprint.py",
             "tools/run_slice3_uat.py",
             "tools/run_slice3_gate.py",
+            "tools/run_slice3_review_api.py",
             *SLICE3_TESTS,
         )
     ),
     *_slice3_module_inputs(),
+    *_review_web_inputs(),
 )
 
 
@@ -113,8 +146,9 @@ def default_checks(
     source_root: Path,
     output_root: Path,
     run_id: str,
+    database_url: str | None = None,
 ) -> tuple[GateCheck, ...]:
-    uat = (
+    uat_values = [
         sys.executable,
         "tools/run_slice3_uat.py",
         "--source-root",
@@ -123,7 +157,10 @@ def default_checks(
         str(output_root),
         "--run-id",
         run_id,
-    )
+    ]
+    if database_url is not None:
+        uat_values.extend(("--database-url", database_url))
+    uat = tuple(uat_values)
     diagnostic_uat = (*uat, "--allow-blocked")
     acceptance = (*uat, "--verify-existing")
     return (
@@ -150,6 +187,10 @@ def main(argv: tuple[str, ...] | list[str] | None = None) -> int:
     parser.add_argument("--uat-output-root", type=Path)
     parser.add_argument("--uat-run-id")
     parser.add_argument(
+        "--database-url",
+        help="optional pre-migrated review database used by the Slice 3 UAT chain",
+    )
+    parser.add_argument(
         "--inject-failure",
         choices=(
             "aggregate",
@@ -167,6 +208,7 @@ def main(argv: tuple[str, ...] | list[str] | None = None) -> int:
         source_root=args.source_root.resolve(),
         output_root=uat_output.resolve(),
         run_id=run_id,
+        database_url=args.database_url,
     )
     return run_gate(
         output=output,

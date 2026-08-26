@@ -10,8 +10,11 @@ import pytest
 from toeflex_cloud.corpus_intelligence import (
     CandidateSubjectType,
     CorpusSnapshot,
+    DiscoveryEvidence,
+    DiscoveryEvidenceKind,
     DiscoveryRun,
     DiscoverySection,
+    DiscoverySectionReviewDecision,
     ExamOccurrence,
     FeatureAvailability,
     OccurrenceEvidenceKind,
@@ -216,6 +219,56 @@ def test_unassigned_discovery_and_source_mismatch_are_blocking(tmp_path: Path) -
     assert QuestionOccurrenceFindingCode.SOURCE_DIGEST_MISMATCH in {
         finding.code for finding in mismatch.findings
     }
+
+
+def test_reviewed_section_overlay_is_audited_without_mutating_discovery(tmp_path: Path) -> None:
+    root = tmp_path / "corpus"
+    root.mkdir()
+    path = root / "mystery.txt"
+    path.write_text("Passage: context\nQuestion 1", encoding="utf-8")
+    snapshot = freeze_corpus(root)
+    discovery = discover_snapshot(snapshot, root=root)
+    original_result = discovery.results[0]
+    decision = DiscoverySectionReviewDecision(
+        decision_id="section-decision-reviewed",
+        snapshot_id=snapshot.snapshot_id,
+        discovery_run_id=discovery.run_id,
+        relative_path=original_result.relative_path,
+        assigned_section=DiscoverySection.READING,
+        reviewer_user_id="reviewer-1",
+        trace_id="trace-section-reviewed",
+        idempotency_key="idempotency-section-reviewed",
+        occurred_at=datetime(2026, 8, 26, tzinfo=UTC),
+        evidence=(
+            DiscoveryEvidence(
+                evidence_id="section-review-evidence",
+                snapshot_id=snapshot.snapshot_id,
+                relative_path=original_result.relative_path,
+                source_package_id=original_result.source_package_id,
+                source_sha256=original_result.source_sha256,
+                kind=DiscoveryEvidenceKind.SOURCE_METADATA,
+                section=DiscoverySection.READING,
+                value="reviewer inspected the source-bound item intent",
+            ),
+        ),
+        reason="The source presents a Reading passage followed by an item.",
+    )
+
+    reviewed = derive_question_occurrences(
+        snapshot,
+        discovery,
+        accepted_exam_occurrences=(_accepted(snapshot),),
+        section_review_decisions=(decision,),
+    )
+
+    assert reviewed.complete is True
+    assert reviewed.occurrences
+    assert all(item.section is DiscoverySection.READING for item in reviewed.occurrences)
+    assert all(
+        item.section_review_decision_id == decision.decision_id for item in reviewed.occurrences
+    )
+    assert discovery.results[0] == original_result
+    assert discovery.results[0].assigned_section is None
 
 
 def test_cross_snapshot_inputs_are_rejected(tmp_path: Path) -> None:

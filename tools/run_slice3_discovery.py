@@ -8,14 +8,18 @@ import os
 import shutil
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Sequence
 from hashlib import sha256
 from pathlib import Path
+from typing import TypedDict
 
 from toeflex_cloud.corpus_intelligence import (
     CorpusSnapshot,
     DiscoveryRun,
+    DiscoverySectionReviewDecision,
     RelationalCorpusDiscoveryRepository,
+    RelationalCorpusReviewRepository,
     RelationalCorpusSnapshotRepository,
     discover_snapshot,
 )
@@ -31,6 +35,12 @@ _BUNDLE_FILES = {
     "review_template.json",
     "run_manifest.json",
 }
+
+
+class _ReviewState(TypedDict):
+    unresolved_asset_paths: list[str]
+    blocking_finding_ids: list[str]
+    counts_by_section: dict[str, int]
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -84,6 +94,48 @@ def _load_snapshot(path: Path) -> CorpusSnapshot:
         raise RuntimeError(f"invalid frozen Corpus Snapshot artifact: {path}") from exc
 
 
+def _review_state(
+    run: DiscoveryRun,
+    decisions: tuple[DiscoverySectionReviewDecision, ...],
+) -> _ReviewState:
+    """Project append-only human decisions without mutating frozen discovery."""
+
+    by_path = {item.relative_path: item for item in decisions}
+    unresolved = [
+        result.relative_path
+        for result in run.results
+        if result.assignment_status.value != "proposed"
+        and (result.relative_path not in by_path or by_path[result.relative_path].is_ambiguous)
+    ]
+    resolved_paths = {item.relative_path for item in decisions if not item.is_ambiguous}
+    blocking = [
+        finding.finding_id
+        for finding in run.findings
+        if finding.severity.value == "blocking"
+        and not (
+            finding.relative_path in resolved_paths
+            and finding.code.value in {"unassigned_section", "conflicting_section"}
+        )
+    ]
+    counts = Counter(
+        effective_section.value
+        for result in run.results
+        if (
+            effective_section := (
+                by_path[result.relative_path].assigned_section
+                if result.relative_path in by_path
+                else result.assigned_section
+            )
+        )
+        is not None
+    )
+    return _ReviewState(
+        unresolved_asset_paths=unresolved,
+        blocking_finding_ids=blocking,
+        counts_by_section=dict(sorted(counts.items())),
+    )
+
+
 def _write_staged_bundle(
     snapshot: CorpusSnapshot,
     run: DiscoveryRun,
@@ -91,7 +143,9 @@ def _write_staged_bundle(
     output: Path,
     duration_seconds: float,
     persisted: bool,
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...],
 ) -> dict[str, object]:
+    review_state = _review_state(run, section_decisions)
     discovery_payload = {
         "artifact_schema_version": "slice3.discovery-results.v1",
         "discovery_run": run.model_dump(mode="json"),
@@ -100,7 +154,7 @@ def _write_staged_bundle(
     review_template = {
         "artifact_schema_version": "slice3.discovery-review-template.v1",
         "complete": run.complete,
-        "decisions": [],
+        "decisions": [item.model_dump(mode="json") for item in section_decisions],
         "human_review_required": True,
         "message": (
             "Broad discovery is unpublished coarse evidence only. Section proposals, "
@@ -108,14 +162,8 @@ def _write_staged_bundle(
         ),
         "review_fields": ["relative_path", "assignment_status", "evidence", "decision", "reason"],
         "snapshot_id": snapshot.snapshot_id,
-        "unresolved_asset_paths": [
-            result.relative_path
-            for result in run.results
-            if result.assignment_status.value != "proposed"
-        ],
-        "blocking_finding_ids": [
-            finding.finding_id for finding in run.findings if finding.severity.value == "blocking"
-        ],
+        "unresolved_asset_paths": review_state["unresolved_asset_paths"],
+        "blocking_finding_ids": review_state["blocking_finding_ids"],
     }
     run_manifest: dict[str, object] = {
         "artifact_schema_version": "slice3.discovery-run.v1",
@@ -126,10 +174,10 @@ def _write_staged_bundle(
             "processed_asset_count": run.processed_asset_count,
             "result_count": len(run.results),
             "finding_count": len(run.findings),
-            "blocking_finding_count": run.blocking_finding_count,
-            "unassigned_count": run.unassigned_count,
+            "blocking_finding_count": len(review_state["blocking_finding_ids"]),
+            "unassigned_count": len(review_state["unresolved_asset_paths"]),
             "counts_by_status": run.counts_by_status,
-            "counts_by_section": run.counts_by_section,
+            "counts_by_section": review_state["counts_by_section"],
         },
         "persisted": persisted,
         "published": False,
@@ -169,6 +217,7 @@ def _resolve_existing_bundle(
     snapshot: CorpusSnapshot,
     run: DiscoveryRun,
     persisted: bool,
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...],
 ) -> dict[str, object]:
     if (
         not output.is_dir()
@@ -191,29 +240,25 @@ def _resolve_existing_bundle(
         "discovery_run": run.model_dump(mode="json"),
         "snapshot_id": snapshot.snapshot_id,
     }
-    expected_unresolved = [
-        result.relative_path
-        for result in run.results
-        if result.assignment_status.value != "proposed"
-    ]
-    expected_blocking = [
-        finding.finding_id for finding in run.findings if finding.severity.value == "blocking"
-    ]
+    review_state = _review_state(run, section_decisions)
+    expected_unresolved = review_state["unresolved_asset_paths"]
+    expected_blocking = review_state["blocking_finding_ids"]
     expected_metrics = {
         "eligible_asset_count": run.eligible_asset_count,
         "processed_asset_count": run.processed_asset_count,
         "result_count": len(run.results),
         "finding_count": len(run.findings),
-        "blocking_finding_count": run.blocking_finding_count,
-        "unassigned_count": run.unassigned_count,
+        "blocking_finding_count": len(expected_blocking),
+        "unassigned_count": len(expected_unresolved),
         "counts_by_status": run.counts_by_status,
-        "counts_by_section": run.counts_by_section,
+        "counts_by_section": review_state["counts_by_section"],
     }
     if (
         discovery_manifest != expected_discovery
         or not isinstance(review_template, dict)
         or review_template.get("artifact_schema_version") != "slice3.discovery-review-template.v1"
-        or review_template.get("decisions") != []
+        or review_template.get("decisions")
+        != [item.model_dump(mode="json") for item in section_decisions]
         or review_template.get("complete") is not run.complete
         or review_template.get("human_review_required") is not True
         or review_template.get("review_fields")
@@ -268,11 +313,12 @@ def publish_artifact(
     output: Path,
     duration_seconds: float,
     persisted: bool,
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...] = (),
 ) -> dict[str, object]:
     """Atomically publish one complete, unpublished discovery bundle."""
 
     if output.exists():
-        return _resolve_existing_bundle(output, snapshot, run, persisted)
+        return _resolve_existing_bundle(output, snapshot, run, persisted, section_decisions)
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.staging-", dir=output.parent))
     try:
@@ -282,11 +328,18 @@ def publish_artifact(
             output=stage,
             duration_seconds=duration_seconds,
             persisted=persisted,
+            section_decisions=section_decisions,
         )
         try:
             os.rename(stage, output)
         except FileExistsError:
-            return _resolve_existing_bundle(output, snapshot, run, persisted)
+            return _resolve_existing_bundle(
+                output,
+                snapshot,
+                run,
+                persisted,
+                section_decisions,
+            )
         stage = Path()
         return manifest
     finally:
@@ -313,9 +366,14 @@ def run(
     started = time.monotonic()
     discovery_run = discover_snapshot(snapshot, root=resolved_root)
     persisted = False
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...] = ()
     if database_url is not None:
         RelationalCorpusSnapshotRepository(database_url).store_snapshot(snapshot)
         RelationalCorpusDiscoveryRepository(database_url).store_run(snapshot, discovery_run)
+        section_decisions = RelationalCorpusReviewRepository(database_url).list_section_decisions(
+            snapshot.snapshot_id,
+            discovery_run.run_id,
+        )
         persisted = True
     return publish_artifact(
         snapshot,
@@ -323,6 +381,7 @@ def run(
         output=output,
         duration_seconds=time.monotonic() - started,
         persisted=persisted,
+        section_decisions=section_decisions,
     )
 
 

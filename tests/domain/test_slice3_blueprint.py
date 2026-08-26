@@ -140,6 +140,7 @@ def _blueprint(
     return derive_corpus_blueprint(
         snapshot_id=derivation.snapshot_id,
         derivation=derivation,
+        candidate_set_id="cluster-candidate-set-domain-fixture",
         clusters=clusters,
         memberships=memberships,
         decisions=decisions,

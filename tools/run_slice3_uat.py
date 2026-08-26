@@ -534,6 +534,7 @@ def _execute_chain(
     staging: Path,
     *,
     source_root: Path,
+    database_url: str | None,
     inject_failure: str | None,
 ) -> dict[str, object] | None:
     current_stage = "inventory"
@@ -560,6 +561,7 @@ def _execute_chain(
             lambda: run_slice3_occurrences.run(
                 snapshot_path=snapshot_path,
                 output=staging / "occurrences",
+                database_url=database_url,
             ),
         )
         execute(
@@ -568,6 +570,7 @@ def _execute_chain(
                 snapshot_path=snapshot_path,
                 root=source_root,
                 output=staging / "discovery",
+                database_url=database_url,
             ),
         )
         candidate_path = staging / "occurrences" / "candidate_manifest.json"
@@ -580,6 +583,7 @@ def _execute_chain(
                 discovery_path=discovery_path,
                 candidate_path=candidate_path,
                 output=staging / "question-occurrences",
+                database_url=database_url,
             ),
         )
         occurrence_path = staging / "question-occurrences" / "occurrence_manifest.json"
@@ -598,6 +602,7 @@ def _execute_chain(
                 occurrences_path=occurrence_path,
                 projection_path=staging / "vector",
                 output=staging / "clustering",
+                database_url=database_url,
             ),
         )
         execute(
@@ -608,6 +613,7 @@ def _execute_chain(
                 occurrences_path=occurrence_path,
                 clustering_path=staging / "clustering",
                 output=staging / "blueprint",
+                database_url=database_url,
             ),
         )
     except Exception as exc:  # noqa: BLE001 - UAT retains a diagnostic artifact.
@@ -638,6 +644,7 @@ def run(
     source_root: Path,
     output_root: Path,
     run_id: str = "slice3-uat",
+    database_url: str | None = None,
     inject_failure: str | None = None,
 ) -> dict[str, object]:
     """Execute the complete unpublished chain, returning a Gate-relevant manifest."""
@@ -650,7 +657,12 @@ def run(
         )
         try:
             started = time.monotonic()
-            error = _execute_chain(replay, source_root=source_root, inject_failure=inject_failure)
+            error = _execute_chain(
+                replay,
+                source_root=source_root,
+                database_url=database_url,
+                inject_failure=inject_failure,
+            )
             _ensure_stage_directories(replay)
             candidate, artifact = _build_manifest(
                 replay,
@@ -669,7 +681,12 @@ def run(
     staging = Path(tempfile.mkdtemp(prefix=f".{output_root.name}.staging-", dir=output_root.parent))
     try:
         started = time.monotonic()
-        error = _execute_chain(staging, source_root=source_root, inject_failure=inject_failure)
+        error = _execute_chain(
+            staging,
+            source_root=source_root,
+            database_url=database_url,
+            inject_failure=inject_failure,
+        )
         _ensure_stage_directories(staging)
         run_manifest, artifact = _build_manifest(
             staging,
@@ -691,6 +708,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--source-root", type=Path, default=DEFAULT_SOURCE_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--run-id", default="slice3-uat")
+    parser.add_argument(
+        "--database-url",
+        help="optional pre-migrated relational database containing audited review decisions",
+    )
     parser.add_argument("--inject-failure", choices=STAGE_NAMES)
     parser.add_argument(
         "--allow-blocked",
@@ -710,6 +731,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source_root=args.source_root,
             output_root=args.output_root,
             run_id=args.run_id,
+            database_url=args.database_url,
             inject_failure=args.inject_failure,
         )
     print(json.dumps(manifest, ensure_ascii=False, sort_keys=True))

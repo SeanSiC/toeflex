@@ -15,6 +15,7 @@ from pathlib import Path
 from toeflex_cloud.corpus_intelligence import (
     CorpusSnapshot,
     DiscoveryRun,
+    DiscoverySectionReviewDecision,
     ExamOccurrence,
     OccurrenceCandidateSet,
     OccurrenceReviewDecision,
@@ -23,6 +24,7 @@ from toeflex_cloud.corpus_intelligence import (
     RelationalCorpusDiscoveryRepository,
     RelationalCorpusOccurrenceRepository,
     RelationalCorpusQuestionOccurrenceRepository,
+    RelationalCorpusReviewRepository,
     RelationalCorpusSnapshotRepository,
     derive_question_occurrences,
 )
@@ -406,6 +408,7 @@ def run(
     accepted: tuple[ExamOccurrence, ...] = ()
     duplicate_groups: tuple[RawDuplicateGroup, ...] = ()
     decisions: tuple[OccurrenceReviewDecision, ...] = ()
+    section_decisions: tuple[DiscoverySectionReviewDecision, ...] = ()
     persisted = False
     if database_url is not None:
         RelationalCorpusSnapshotRepository(database_url).store_snapshot(snapshot)
@@ -414,12 +417,17 @@ def run(
         accepted = occurrence_repository.list_occurrences(snapshot.snapshot_id)
         duplicate_groups = occurrence_repository.list_raw_duplicate_groups(snapshot.snapshot_id)
         decisions = occurrence_repository.list_decisions(snapshot.snapshot_id)
+        section_decisions = RelationalCorpusReviewRepository(database_url).list_section_decisions(
+            snapshot.snapshot_id,
+            discovery_run.run_id,
+        )
     derivation = derive_question_occurrences(
         snapshot,
         discovery_run,
         accepted_exam_occurrences=accepted,
         accepted_raw_duplicate_groups=duplicate_groups,
         review_decisions=decisions,
+        section_review_decisions=section_decisions,
         candidate_set=candidate_set,
     )
     if database_url is not None:

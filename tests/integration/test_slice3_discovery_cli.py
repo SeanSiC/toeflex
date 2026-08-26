@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from toeflex_cloud.corpus_intelligence import freeze_corpus
+from toeflex_cloud.corpus_intelligence import (
+    DiscoverySection,
+    DiscoverySectionReviewDecision,
+    discover_snapshot,
+    freeze_corpus,
+)
 
-from tools.run_slice3_discovery import run
+from tools.run_slice3_discovery import _review_state, run
 
 
 def test_discovery_cli_replays_an_unpublished_bundle_atomically(tmp_path: Path) -> None:
@@ -91,3 +97,32 @@ def test_discovery_cli_rejects_tampered_review_semantics(tmp_path: Path) -> None
 
     with pytest.raises(RuntimeError, match="output conflicts"):
         run(snapshot_path=snapshot_path, root=root, output=output)
+
+
+def test_reviewed_section_replaces_machine_assignment_in_counts(tmp_path: Path) -> None:
+    root = tmp_path / "corpus"
+    (root / "Reading").mkdir(parents=True)
+    (root / "Reading" / "set.txt").write_text(
+        "Reading passage and question evidence.",
+        encoding="utf-8",
+    )
+    snapshot = freeze_corpus(root)
+    discovery = discover_snapshot(snapshot, root=root)
+    result = discovery.results[0]
+    decision = DiscoverySectionReviewDecision(
+        decision_id="section-decision-count-overlay",
+        snapshot_id=snapshot.snapshot_id,
+        discovery_run_id=discovery.run_id,
+        relative_path=result.relative_path,
+        assigned_section=DiscoverySection.WRITING,
+        reviewer_user_id="reviewer-1",
+        trace_id="trace-count-overlay",
+        idempotency_key="idempotency-count-overlay",
+        occurred_at=datetime(2026, 8, 26, tzinfo=UTC),
+        evidence=result.evidence,
+        reason="The reviewer confirmed the effective section for this source asset.",
+    )
+
+    state = _review_state(discovery, (decision,))
+
+    assert state["counts_by_section"] == {"writing": 1}
