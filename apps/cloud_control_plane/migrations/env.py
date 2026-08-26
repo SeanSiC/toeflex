@@ -30,13 +30,18 @@ def run_migrations_online() -> None:
             connectable,
             "connect",
             lambda dbapi_connection, _connection_record: dbapi_connection.execute(
-                "PRAGMA foreign_keys=ON"
+                "PRAGMA foreign_keys=OFF"
             ),
         )
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
             context.run_migrations()
+        if connectable.dialect.name == "sqlite":
+            violations = tuple(connection.exec_driver_sql("PRAGMA foreign_key_check"))
+            if violations:
+                raise RuntimeError("migration left invalid SQLite foreign keys")
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
 if context.is_offline_mode():
