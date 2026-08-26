@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from tools.run_slice3_review_api import classify_gate_result
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _manifest(root: Path, name: str, payload: object) -> None:
@@ -18,6 +22,19 @@ def _manifest(root: Path, name: str, payload: object) -> None:
 def _gate_checks(*failed: str) -> list[dict[str, object]]:
     names = ("aggregate", "slice3-targeted", "slice3-real-uat", "slice3-acceptance")
     return [{"name": name, "exit_code": 1 if name in failed else 0} for name in names]
+
+
+def test_documented_review_api_script_entrypoint_is_runnable() -> None:
+    completed = subprocess.run(
+        (sys.executable, "tools/run_slice3_review_api.py", "--help"),
+        cwd=_REPOSITORY_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "toeflex-slice3-review-api" in completed.stdout
 
 
 def test_classifier_reports_passed_gate(tmp_path: Path) -> None:

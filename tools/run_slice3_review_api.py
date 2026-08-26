@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import uvicorn
 from toeflex_cloud.application import create_app
@@ -17,7 +17,12 @@ from toeflex_cloud.corpus_intelligence.review_import import (
     ReviewImportService,
 )
 
-from tools.migrations import apply
+if TYPE_CHECKING:
+    from tools.migrations import apply
+elif __package__ in (None, ""):
+    from migrations import apply
+else:
+    from tools.migrations import apply
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE_ROOT = REPOSITORY_ROOT / "sample_data"
